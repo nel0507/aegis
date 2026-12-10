@@ -21,6 +21,3 @@ build_out.txt
 # Backups
 *.bak
 *.bak-*
-
-# Local runtime config (per-machine)
-solis/bin/*.ini
