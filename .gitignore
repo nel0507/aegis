@@ -1,0 +1,26 @@
+# Build outputs & binaries
+bin/
+build/
+*.exe
+*.obj
+*.pdb
+*.ilk
+*.lib
+*.exp
+*.dll
+*.res
+
+# Loader build tree
+loader/x64/
+
+# Logs & build capture
+*.log
+build_out.txt
+.mark
+
+# Backups
+*.bak
+*.bak-*
+
+# Local runtime config (per-machine)
+solis/bin/*.ini

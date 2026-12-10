@@ -11,8 +11,8 @@
 #include <windows.h>
 #include <winhttp.h>
 
-#include "../AegisPlatform/loader/src/aegis_security.hpp"
-#include "../AegisPlatform/loader/src/json_mini.h"
+#include "../loader/src/aegis_security.hpp"
+#include "../loader/src/json_mini.h"
 
 #include <atomic>
 #include <chrono>
