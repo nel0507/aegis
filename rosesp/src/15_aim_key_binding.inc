@@ -287,6 +287,12 @@ bool CreateOverlay(Overlay& ov, HINSTANCE instance)
     wc.hInstance = instance;
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     wc.lpszClassName = kOverlayClass;
+    // Same shield the loader shows: resource 1 from rosesp.rc, copied from
+    // loader\resources\aegis.ico. hIconSm matters for the small size Windows
+    // picks on the taskbar and in alt-tab.
+    wc.hIcon = LoadIconW(instance, MAKEINTRESOURCEW(1));
+    wc.hIconSm = static_cast<HICON>(LoadImageW(instance, MAKEINTRESOURCEW(1), IMAGE_ICON,
+        GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR));
     if (!RegisterClassExW(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS)
         return false;
 
@@ -299,6 +305,13 @@ bool CreateOverlay(Overlay& ov, HINSTANCE instance)
         0, 0, 100, 100, nullptr, nullptr, instance, nullptr);
     if (!ov.hwnd)
         return false;
+
+    // Both sizes, explicitly: the window class only seeds the icon, and anything
+    // that asks the window (rather than the class) still gets the shield.
+    if (wc.hIcon)
+        SendMessageW(ov.hwnd, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(wc.hIcon));
+    if (wc.hIconSm)
+        SendMessageW(ov.hwnd, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(wc.hIconSm));
 
     // Use DWM per-pixel alpha composition (LWA_ALPHA + full-sheet DWM frame
     // extension). Works reliably across all Windows 10 & Windows 11 builds/GPUs

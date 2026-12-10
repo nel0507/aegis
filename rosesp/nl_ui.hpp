@@ -220,30 +220,36 @@ inline void DrawAegisEmblem(ImDrawList* draw, const ImVec2& center, float size, 
     draw->PathArcTo(center, r + 3.6f, orbitA, orbitA + 1.85f, 24);
     draw->PathStroke(g_state.accent_bright.to_u32(0.85f), 0, 1.5f);
 
-    draw->AddRectFilled(tl, br, g_state.frame_active.to_u32(), size * 0.28f);
-    draw->AddRect(tl, br, g_state.accent_color.to_u32(0.75f), size * 0.28f, 0, 1.2f);
+    draw->AddRectFilled(tl, br, IM_COL32(28, 16, 22, 255), size * 0.24f);
+    draw->AddRect(tl, br, IM_COL32(244, 63, 94, 85), size * 0.24f, 0, 1.1f);
 
-    // Geometric Aegis crimson shield polygon
+    // Geometric Aegis crimson shield polygon - the same five points, in the same
+    // order, with the same closing sixth vertex the loader draws in
+    // DrawAegisLogo(). Fixed crimson on purpose: the mark is identity, not theme.
     ImVec2 shield[6] = {
         { center.x,             center.y - r * 0.62f },
-        { center.x + r * 0.56f, center.y - r * 0.34f },
-        { center.x + r * 0.50f, center.y + r * 0.22f },
+        { center.x + r * 0.56f, center.y - r * 0.36f },
+        { center.x + r * 0.52f, center.y + r * 0.22f },
         { center.x,             center.y + r * 0.66f },
-        { center.x - r * 0.50f, center.y + r * 0.22f },
-        { center.x - r * 0.56f, center.y - r * 0.34f },
+        { center.x - r * 0.52f, center.y + r * 0.22f },
+        { center.x - r * 0.56f, center.y - r * 0.36f },
     };
-    draw->AddConvexPolyFilled(shield, 6, g_state.accent_color.to_u32(0.28f));
-    draw->AddPolyline(shield, 6, g_state.accent_bright.to_u32(0.95f), ImDrawFlags_Closed, 1.5f);
+    draw->AddConvexPolyFilled(shield, 6, IM_COL32(220, 38, 38, 46));
+    draw->AddPolyline(shield, 6, IM_COL32(248, 113, 113, 255), ImDrawFlags_Closed, 1.9f);
 
     // Crisp inner 'A' chevron
     const ImVec2 top(center.x, center.y - r * 0.28f);
-    const ImVec2 bl(center.x - r * 0.26f, center.y + r * 0.26f);
-    const ImVec2 brA(center.x + r * 0.26f, center.y + r * 0.26f);
-    draw->AddLine(top, bl, g_state.text.to_u32(), 1.6f);
-    draw->AddLine(top, brA, g_state.text.to_u32(), 1.6f);
-    draw->AddLine(ImVec2(center.x - r * 0.14f, center.y + r * 0.08f),
-                  ImVec2(center.x + r * 0.14f, center.y + r * 0.08f),
-                  g_state.accent_bright.to_u32(), 1.5f);
+    const ImVec2 bl(center.x - r * 0.28f, center.y + r * 0.28f);
+    const ImVec2 brA(center.x + r * 0.28f, center.y + r * 0.28f);
+    draw->AddLine(top, bl, IM_COL32(252, 246, 248, 255), 2.1f);
+    draw->AddLine(top, brA, IM_COL32(252, 246, 248, 255), 2.1f);
+    draw->AddLine(ImVec2(center.x - r * 0.16f, center.y + r * 0.08f),
+                  ImVec2(center.x + r * 0.16f, center.y + r * 0.08f),
+                  IM_COL32(251, 113, 133, 255), 1.9f);
+
+    // Crimson emblem status dot, top right - present on the loader mark.
+    draw->AddCircleFilled(ImVec2(center.x + r * 0.62f, center.y - r * 0.62f),
+                          size * 0.09f, IM_COL32(244, 63, 94, 255));
 }
 
 inline void DrawWindowShell(ImDrawList* draw, const ImVec2& pos, const ImVec2& size,

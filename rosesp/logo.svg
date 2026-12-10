@@ -1,17 +1,38 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" fill="none">
   <defs>
-    <linearGradient id="bgGrad" x1="12" y1="8" x2="116" y2="120" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#141824"/>
-      <stop offset="100%" stop-color="#090B10"/>
+    <linearGradient id="brightL" x1="12" y1="14" x2="58" y2="114" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FA1E39"/>
+      <stop offset="55%" stop-color="#D7132D"/>
+      <stop offset="100%" stop-color="#9A0920"/>
     </linearGradient>
-    <linearGradient id="accentGrad" x1="28" y1="22" x2="100" y2="106" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#60A5FA"/>
-      <stop offset="55%" stop-color="#6366F1"/>
-      <stop offset="100%" stop-color="#A78BFA"/>
+    <linearGradient id="darkInner" x1="62" y1="20" x2="36" y2="112" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#8A071A"/>
+      <stop offset="100%" stop-color="#5B0513"/>
+    </linearGradient>
+    <linearGradient id="midL" x1="22" y1="86" x2="90" y2="74" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#EB1936"/>
+      <stop offset="100%" stop-color="#B10C24"/>
+    </linearGradient>
+    <linearGradient id="brightR" x1="66" y1="14" x2="108" y2="80" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#F71C37"/>
+      <stop offset="100%" stop-color="#B90E27"/>
+    </linearGradient>
+    <linearGradient id="footR" x1="74" y1="74" x2="118" y2="114" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#D9142F"/>
+      <stop offset="100%" stop-color="#760618"/>
     </linearGradient>
   </defs>
-  <rect x="4" y="4" width="120" height="120" rx="28" fill="url(#bgGrad)" stroke="rgba(255,255,255,0.14)" stroke-width="2"/>
-  <path d="M64 22L98 37V64C98 85.5 83.2 101.4 64 108C44.8 101.4 30 85.5 30 64V37L64 22Z" fill="rgba(59,130,246,0.10)" stroke="url(#accentGrad)" stroke-width="5" stroke-linejoin="round"/>
-  <path d="M64 38L82 78H72.5L68.8 69H59.2L55.5 78H46L64 38ZM64 51.5L60.8 61H67.2L64 51.5Z" fill="#F8FAFC"/>
-  <circle cx="94" cy="34" r="5" fill="#10B981"/>
+  <!-- Left leg + crossbar dart -->
+  <polygon points="61.5,14 61.5,32 30,96 10,114" fill="url(#brightL)"/>
+  <polygon points="61.5,32 61.5,54 47.5,82 30,96" fill="url(#darkInner)"/>
+  <polygon points="10,114 30,96 36,102 32.5,114" fill="#6E0616"/>
+  <polygon points="30,96 47.5,82 88,73.5 36,102" fill="url(#midL)"/>
+  <polygon points="36,102 88,73.5 76,82 32.5,114" fill="#8C081C"/>
+  <!-- Upper-right leg -->
+  <polygon points="66.5,14 97.5,68 89.5,70.5 66.5,32" fill="url(#brightR)"/>
+  <polygon points="66.5,32 89.5,70.5 76,72.5 66.5,54" fill="url(#darkInner)"/>
+  <!-- Lower-right detached leg + foot -->
+  <polygon points="99,73.5 118,114 103,104 88.5,81" fill="#E31733"/>
+  <polygon points="88.5,81 103,104 95.5,114 83.5,93 64,93" fill="url(#footR)"/>
+  <polygon points="103,104 118,114 95.5,114" fill="#650514"/>
 </svg>

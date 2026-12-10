@@ -83,7 +83,15 @@ New-Item -ItemType Directory -Force $objDir | Out-Null
 $name  = 'rosesp_' + $ver + '_' + $stamp + '.exe'
 $fe    = Join-Path $out $name
 $logFile = Join-Path $out ('build_' + $stamp + '.log')
-$cmd  = "call `"$vcvars`" >nul 2>&1 && cl $compile $($sources -join ' ') /Fo:`"$objDir\\`" /Fe:`"$fe`" $link > `"$logFile`" 2>&1"
+
+# The icon resource has to be compiled before the link, and rc.exe lives in the
+# Windows SDK that vcvars64.bat puts on PATH. A .res is a link input like an
+# .obj, so it goes in the same command.
+$rcFile = Join-Path $here 'rosesp.rc'
+$resFile = Join-Path $objDir 'rosesp.res'
+$rcStep = "rc /nologo /fo `"$resFile`" `"$rcFile`" && "
+
+$cmd  = "call `"$vcvars`" >nul 2>&1 && $rcStep cl $compile $($sources -join ' ') `"$resFile`" /Fo:`"$objDir\\`" /Fe:`"$fe`" $link > `"$logFile`" 2>&1"
 
 Write-Host '== rosep'
 cmd /c $cmd

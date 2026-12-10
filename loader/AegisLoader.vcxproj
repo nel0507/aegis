@@ -65,7 +65,7 @@
       <HighEntropyVA>true</HighEntropyVA>
       <DataExecutionPrevention>true</DataExecutionPrevention>
       <UACExecutionLevel>RequireAdministrator</UACExecutionLevel>
-      <AdditionalDependencies>d3d11.lib;dxgi.lib;dwmapi.lib;winhttp.lib;bcrypt.lib;crypt32.lib;iphlpapi.lib;shell32.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>d3d11.lib;dxgi.lib;dwmapi.lib;winhttp.lib;bcrypt.lib;crypt32.lib;iphlpapi.lib;shell32.lib;windowscodecs.lib;ole32.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
     <PostBuildEvent>
       <Command>copy /Y "$(ProjectDir)loader.ini" "$(OutDir)loader.ini"</Command>
@@ -82,10 +82,11 @@
     <Link>
       <SubSystem>Windows</SubSystem>
       <UACExecutionLevel>RequireAdministrator</UACExecutionLevel>
-      <AdditionalDependencies>d3d11.lib;dxgi.lib;dwmapi.lib;winhttp.lib;bcrypt.lib;crypt32.lib;iphlpapi.lib;shell32.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>d3d11.lib;dxgi.lib;dwmapi.lib;winhttp.lib;bcrypt.lib;crypt32.lib;iphlpapi.lib;shell32.lib;windowscodecs.lib;ole32.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
   </ItemDefinitionGroup>
   <ItemGroup>
+    <ClInclude Include="src\aegis_logo_data.h" />
     <ClInclude Include="src\aegis_security.hpp" />
     <ClInclude Include="src\api_client.h" />
     <ClInclude Include="src\dpapi_store.h" />
@@ -124,5 +125,13 @@
   <ItemGroup>
     <ResourceCompile Include="resources\app.rc" />
   </ItemGroup>
+  <!-- Layout preview tooling. Only defined when the build is invoked with
+       /p:AegisPreview=true, so a shipping binary has no preview auth path
+       compiled in at all - not a flag that can be flipped at runtime. -->
+  <ItemDefinitionGroup Condition="'$(AegisPreview)' == 'true'">
+    <ClCompile>
+      <PreprocessorDefinitions>AEGIS_PREVIEW;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ClCompile>
+  </ItemDefinitionGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
 </Project>

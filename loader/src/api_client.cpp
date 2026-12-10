@@ -711,6 +711,7 @@ CloudConfigResult ApiClient::FetchAccountConfig(const std::string& token, const 
     out.schemaVersion = static_cast<int>(root.GetInt("schemaVersion", 0));
     out.outdated = root.GetBool("outdated", false);
     out.updatedAt = root.GetString("updatedAt");
+    out.sha256 = root.GetString("sha256");
 
     // The document this client writes carries its own format tag; anything else
     // (an uploaded JSON snapshot from the web dashboard) is left untouched here
@@ -724,35 +725,89 @@ CloudConfigResult ApiClient::FetchAccountConfig(const std::string& token, const 
     return out;
 }
 
-bool ApiClient::SaveAccountConfig(
+CloudSaveResult ApiClient::SaveAccountConfig(
     const std::string& token,
     const std::string& productSlug,
     const std::string& filename,
     const std::string& content,
     const std::string& clientVersion,
-    std::string& outError) const {
-    const std::string payload =
+    const std::string& baseUpdatedAt,
+    bool enforceBase) const {
+    CloudSaveResult out{};
+
+    std::string payload =
         "{\"productSlug\":\"" + json_mini::Escape(productSlug) +
         "\",\"clientVersion\":\"" + json_mini::Escape(clientVersion) +
         "\",\"schemaVersion\":1,\"config\":{\"format\":\"aegis-ini-v1\",\"filename\":\"" +
-        json_mini::Escape(filename) + "\",\"content\":\"" + json_mini::Escape(content) + "\"}}";
+        json_mini::Escape(filename) + "\",\"content\":\"" + json_mini::Escape(content) + "\"}";
+    if (enforceBase) {
+        payload += ",\"baseUpdatedAt\":\"" + json_mini::Escape(baseUpdatedAt) + "\"";
+    }
+    payload += "}";
 
     HttpResponse resp = SendJsonRequest(L"PUT", AEGIS_XOR("/api/v1/account/config"), payload, token);
+    out.httpStatus = resp.statusCode;
     if (!resp.transportOk) {
-        outError = resp.error;
-        return false;
+        out.error = resp.error;
+        out.errorCode = "NETWORK_ERROR";
+        return out;
     }
+
     json_mini::Value root;
     json_mini::Parser parser(resp.body);
     if (!parser.Parse(root) || !root.IsObject()) {
-        outError = "Malformed cloud save response.";
-        return false;
+        out.error = "Malformed cloud save response.";
+        return out;
+    }
+
+    out.errorCode = root.GetString("code", "CONFIG_FAILED");
+    out.error = root.GetString("error", "Cloud save rejected.");
+    out.updatedAt = root.GetString("updatedAt");
+    out.sha256 = root.GetString("sha256");
+
+    if (resp.statusCode == 409) {
+        out.conflict = true;
+        return out;
     }
     if (resp.statusCode != 200 || !root.GetBool("ok", false)) {
-        outError = root.GetString("error", "Cloud save rejected.");
-        return false;
+        return out;
     }
-    return true;
+
+    out.ok = true;
+    out.unchanged = root.GetBool("unchanged", false);
+    return out;
+}
+
+CloudConfigMeta ApiClient::FetchAccountConfigMeta(const std::string& token, const std::string& productSlug) const {
+    CloudConfigMeta out{};
+    const std::string path = "/api/v1/account/config/meta?product=" + json_mini::Escape(productSlug);
+    HttpResponse resp = SendJsonRequest(L"GET", path, "", token);
+    out.httpStatus = resp.statusCode;
+    if (!resp.transportOk) {
+        out.error = resp.error;
+        out.errorCode = "NETWORK_ERROR";
+        return out;
+    }
+
+    json_mini::Value root;
+    json_mini::Parser parser(resp.body);
+    if (!parser.Parse(root) || !root.IsObject()) {
+        out.error = "Malformed cloud config meta response.";
+        return out;
+    }
+    if (resp.statusCode != 200 || !root.GetBool("ok", false)) {
+        out.error = root.GetString("error", "Could not read cloud configuration state.");
+        out.errorCode = root.GetString("code", "CONFIG_FAILED");
+        return out;
+    }
+
+    out.ok = true;
+    out.exists = root.GetBool("exists", false);
+    out.updatedAt = root.GetString("updatedAt");
+    out.sha256 = root.GetString("sha256");
+    out.bytes = root.GetInt("bytes", 0);
+    out.schemaVersion = static_cast<int>(root.GetInt("schemaVersion", 0));
+    return out;
 }
 
 bool ApiClient::ResetAccountConfig(const std::string& token, const std::string& productSlug, std::string& outError) const {

@@ -1,0 +1,10 @@
+// projects/aegis/rosesp/rosesp.rc
+//
+// The client runtime carries the same icon as the loader, byte for byte:
+// logo.ico and loader\resources\aegis.ico are the same file. Windows takes the
+// lowest-numbered icon resource as the executable's own icon, so this is what
+// Explorer, the taskbar and the alt-tab card show.
+//
+// IDI_ICON1 is 1 on purpose - CreateOverlay loads it back with
+// LoadIconW(instance, MAKEINTRESOURCEW(1)) to set the window icon.
+1 ICON "logo.ico"

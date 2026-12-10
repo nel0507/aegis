@@ -101,8 +101,34 @@ struct CloudConfigResult {
     std::string filename;
     std::string content;
     std::string updatedAt;
+    std::string sha256;
     int schemaVersion = 0;
     bool outdated = false;
+};
+
+// Response to the revision probe. No document body: the sync loop uses this to
+// decide whether pulling the body is worth a request at all.
+struct CloudConfigMeta {
+    bool ok = false;
+    bool exists = false;
+    int httpStatus = 0;
+    std::string error;
+    std::string errorCode;
+    std::string updatedAt;
+    std::string sha256;
+    int64_t bytes = 0;
+    int schemaVersion = 0;
+};
+
+struct CloudSaveResult {
+    bool ok = false;
+    bool conflict = false;
+    bool unchanged = false;
+    int httpStatus = 0;
+    std::string error;
+    std::string errorCode;
+    std::string updatedAt;
+    std::string sha256;
 };
 
 class ApiClient {
@@ -161,13 +187,22 @@ public:
     // account, which is why the loader never needs a second login for this.
     CloudConfigResult FetchAccountConfig(const std::string& token, const std::string& productSlug) const;
 
-    bool SaveAccountConfig(
+    // Header-only view of the same row: revision timestamp plus the digest of the
+    // stored document. The sync loop polls this and only pulls the body when the
+    // digest it knows about is no longer the digest the server holds.
+    CloudConfigMeta FetchAccountConfigMeta(const std::string& token, const std::string& productSlug) const;
+
+    // baseUpdatedAt is the revision this save is built on. Pass an empty string
+    // with enforceBase=false for a manual "save now" that is allowed to overwrite
+    // whatever is in the cloud.
+    CloudSaveResult SaveAccountConfig(
         const std::string& token,
         const std::string& productSlug,
         const std::string& filename,
         const std::string& content,
         const std::string& clientVersion,
-        std::string& outError) const;
+        const std::string& baseUpdatedAt,
+        bool enforceBase) const;
 
     bool ResetAccountConfig(const std::string& token, const std::string& productSlug, std::string& outError) const;
 
