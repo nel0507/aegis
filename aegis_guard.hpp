@@ -1,0 +1,408 @@
+// projects/rosesp/aegis_guard.hpp
+// Client runtime protection layer:
+//  1. Mandatory ECDSA P-256 signed launch ticket delivered via AES-256-GCM encrypted
+//     named pipe from Aegis.exe (blocks standalone copying/execution).
+//  2. Independent periodic ECDSA P-256 signed server heartbeat (enforces revokes,
+//     expirations, HWID resets, and maintenance mode live).
+//  3. Hidden anti-debug & .text self-integrity watchdog with server tamper reporting.
+//  4. Clean session release on exit so the license slot frees immediately.
+#pragma once
+
+#include <windows.h>
+#include <winhttp.h>
+
+#include "../AegisPlatform/loader/src/aegis_security.hpp"
+#include "../AegisPlatform/loader/src/json_mini.h"
+
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <ctime>
+#include <string>
+#include <thread>
+#include <vector>
+
+#pragma comment(lib, "winhttp.lib")
+
+namespace aegis_guard {
+
+namespace detail {
+
+struct HttpHandle {
+    HINTERNET h = nullptr;
+    ~HttpHandle() { if (h) WinHttpCloseHandle(h); }
+    HttpHandle() = default;
+    explicit HttpHandle(HINTERNET handle) : h(handle) {}
+    HttpHandle(const HttpHandle&) = delete;
+    HttpHandle& operator=(const HttpHandle&) = delete;
+};
+
+inline std::wstring Utf8ToWide(const std::string& s) {
+    if (s.empty()) return {};
+    int len = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
+    if (len <= 0) return {};
+    std::wstring out(static_cast<size_t>(len), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), out.data(), len);
+    return out;
+}
+
+inline std::string WideToUtf8(const std::wstring& w) {
+    if (w.empty()) return {};
+    int len = WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
+    if (len <= 0) return {};
+    std::string out(static_cast<size_t>(len), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), out.data(), len, nullptr, nullptr);
+    return out;
+}
+
+struct JsonHttpResult {
+    bool transportOk = false;
+    int statusCode = 0;
+    std::string body;
+};
+
+inline JsonHttpResult PostJsonDirect(
+    const std::string& baseUrl,
+    const std::string& path,
+    const std::string& jsonBody,
+    const std::string& bearerToken) {
+    JsonHttpResult res{};
+    std::wstring wurl = Utf8ToWide(baseUrl);
+    URL_COMPONENTS comps{};
+    comps.dwStructSize = sizeof(comps);
+    wchar_t hostBuf[256]{};
+    wchar_t basePathBuf[512]{};
+    comps.lpszHostName = hostBuf;
+    comps.dwHostNameLength = _countof(hostBuf);
+    comps.lpszUrlPath = basePathBuf;
+    comps.dwUrlPathLength = _countof(basePathBuf);
+    if (!WinHttpCrackUrl(wurl.c_str(), static_cast<DWORD>(wurl.size()), 0, &comps))
+        return res;
+
+    const bool isHttps = (comps.nScheme == INTERNET_SCHEME_HTTPS);
+#ifndef ROSESP_DEV_LOCAL_BYPASS
+    if (!isHttps) return res;
+#endif
+
+    std::wstring host(comps.lpszHostName, comps.dwHostNameLength);
+    std::wstring basePath(comps.lpszUrlPath, comps.dwUrlPathLength);
+    while (!basePath.empty() && basePath.back() == L'/') basePath.pop_back();
+    std::wstring fullPath = basePath + Utf8ToWide(path);
+
+    const std::wstring ua = Utf8ToWide(AEGIS_XOR("AegisClient/1.5.0"));
+    HttpHandle hSession(WinHttpOpen(ua.c_str(), WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0));
+    if (!hSession.h) return res;
+    WinHttpSetTimeouts(hSession.h, 8000, 10000, 12000, 20000);
+    if (isHttps) {
+        DWORD secFlags = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2 | WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3;
+        if (!WinHttpSetOption(hSession.h, WINHTTP_OPTION_SECURE_PROTOCOLS, &secFlags, sizeof(secFlags))) {
+            secFlags = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;
+            WinHttpSetOption(hSession.h, WINHTTP_OPTION_SECURE_PROTOCOLS, &secFlags, sizeof(secFlags));
+        }
+    }
+
+    HttpHandle hConnect(WinHttpConnect(hSession.h, host.c_str(), comps.nPort, 0));
+    if (!hConnect.h) return res;
+
+    const DWORD reqFlags = isHttps ? WINHTTP_FLAG_SECURE : 0;
+    HttpHandle hRequest(WinHttpOpenRequest(hConnect.h, L"POST", fullPath.c_str(), nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, reqFlags));
+    if (!hRequest.h) return res;
+
+    std::wstring headers = L"Accept: application/json\r\nContent-Type: application/json\r\n";
+    if (!bearerToken.empty()) {
+        headers += L"Authorization: Bearer " + Utf8ToWide(bearerToken) + L"\r\n";
+    }
+
+    if (!WinHttpSendRequest(hRequest.h, headers.c_str(), static_cast<DWORD>(headers.size()),
+                            jsonBody.empty() ? WINHTTP_NO_REQUEST_DATA : const_cast<char*>(jsonBody.data()),
+                            static_cast<DWORD>(jsonBody.size()), static_cast<DWORD>(jsonBody.size()), 0)) {
+        return res;
+    }
+    if (!WinHttpReceiveResponse(hRequest.h, nullptr))
+        return res;
+
+    DWORD status = 0, statusLen = sizeof(status);
+    WinHttpQueryHeaders(hRequest.h, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                        WINHTTP_HEADER_NAME_BY_INDEX, &status, &statusLen, WINHTTP_NO_HEADER_INDEX);
+    res.statusCode = static_cast<int>(status);
+    res.transportOk = true;
+
+    for (;;) {
+        DWORD avail = 0;
+        if (!WinHttpQueryDataAvailable(hRequest.h, &avail) || avail == 0) break;
+        std::vector<char> chunk(avail);
+        DWORD got = 0;
+        if (!WinHttpReadData(hRequest.h, chunk.data(), avail, &got) || got == 0) break;
+        res.body.append(chunk.data(), got);
+    }
+    return res;
+}
+
+inline std::wstring ReadAndScrubEnvVar(const std::wstring& name) {
+    wchar_t buf[512]{};
+    DWORD n = GetEnvironmentVariableW(name.c_str(), buf, _countof(buf));
+    SetEnvironmentVariableW(name.c_str(), nullptr);
+    if (n == 0 || n >= _countof(buf)) {
+        SecureZeroMemory(buf, sizeof(buf));
+        return {};
+    }
+    std::wstring out(buf, n);
+    SecureZeroMemory(buf, sizeof(buf));
+    return out;
+}
+
+struct GuardState {
+    bool authorized = false;
+    aegis_sec::SignedLaunchTicket ticket{};
+    std::string localHwid;
+    std::atomic<bool> stopFlag{ false };
+    std::thread watchdog;
+};
+
+inline GuardState& State() {
+    static GuardState s{};
+    return s;
+}
+
+} // namespace detail
+
+inline void ReportTamperAndDie(const std::string& eventName, const std::string& reason, std::atomic<bool>* exitFlag) {
+    auto& st = detail::State();
+    if (!st.ticket.apiBase.empty() && !st.ticket.token.empty()) {
+        const std::string body =
+            "{\"event\":\"" + json_mini::Escape(eventName) +
+            "\",\"details\":\"" + json_mini::Escape(reason) +
+            "\",\"hwid\":\"" + json_mini::Escape(st.localHwid) + "\"}";
+        detail::PostJsonDirect(st.ticket.apiBase, AEGIS_XOR("/api/v1/license/tamper-report"), body, st.ticket.token);
+    }
+    if (exitFlag) exitFlag->store(true);
+    Sleep(400);
+    ExitProcess(0xDEAD);
+}
+
+// Verifies runtime integrity and performs encrypted named-pipe launch ticket
+// handshake with Aegis.exe. Returns false if run standalone or tampered.
+inline bool InitializeAndAuthorize() {
+    aegis_sec::CaptureTextSectionBaseline();
+
+    std::string initTamper;
+    if (aegis_sec::DetectDebuggerOrTamper(initTamper)) {
+        return false;
+    }
+
+    auto& st = detail::State();
+    st.localHwid = aegis_sec::ComputeHardwareId();
+
+#ifdef ROSESP_DEV_LOCAL_BYPASS
+    st.authorized = true;
+    return true;
+#else
+    const std::wstring pipeName = detail::ReadAndScrubEnvVar(detail::Utf8ToWide(AEGIS_XOR("AEGIS_IPC_PIPE")));
+    const std::wstring keyHexW  = detail::ReadAndScrubEnvVar(detail::Utf8ToWide(AEGIS_XOR("AEGIS_IPC_KEY")));
+    if (pipeName.empty() || keyHexW.empty()) {
+        return false;
+    }
+
+    const std::string keyHex = detail::WideToUtf8(keyHexW);
+    std::vector<uint8_t> pipeKey;
+    if (!aegis_sec::HexToBytes(keyHex, pipeKey) || pipeKey.size() != 32) {
+        return false;
+    }
+
+    HANDLE hPipe = INVALID_HANDLE_VALUE;
+    for (int attempt = 0; attempt < 25; ++attempt) {
+        hPipe = CreateFileW(pipeName.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+        if (hPipe != INVALID_HANDLE_VALUE) break;
+        if (GetLastError() == ERROR_PIPE_BUSY) {
+            WaitNamedPipeW(pipeName.c_str(), 200);
+        } else {
+            Sleep(100);
+        }
+    }
+    if (hPipe == INVALID_HANDLE_VALUE) {
+        SecureZeroMemory(pipeKey.data(), pipeKey.size());
+        return false;
+    }
+
+    uint32_t frameLen = 0;
+    DWORD got = 0;
+    bool readOk = (ReadFile(hPipe, &frameLen, 4, &got, nullptr) && got == 4 && frameLen >= 32 && frameLen <= 65536);
+    std::vector<uint8_t> encBuf;
+    if (readOk) {
+        encBuf.resize(frameLen);
+        DWORD totalRead = 0;
+        while (totalRead < frameLen) {
+            DWORD chunkGot = 0;
+            if (!ReadFile(hPipe, encBuf.data() + totalRead, frameLen - totalRead, &chunkGot, nullptr) || chunkGot == 0) {
+                readOk = false;
+                break;
+            }
+            totalRead += chunkGot;
+        }
+    }
+
+    if (!readOk) {
+        CloseHandle(hPipe);
+        SecureZeroMemory(pipeKey.data(), pipeKey.size());
+        return false;
+    }
+
+    std::vector<uint8_t> plainBuf;
+    const bool decOk = aegis_sec::DecryptBytesAesGcm(encBuf.data(), encBuf.size(), pipeKey.data(), plainBuf);
+    SecureZeroMemory(pipeKey.data(), pipeKey.size());
+    if (!decOk || plainBuf.empty()) {
+        CloseHandle(hPipe);
+        return false;
+    }
+
+    std::string raw(reinterpret_cast<const char*>(plainBuf.data()), plainBuf.size());
+    SecureZeroMemory(plainBuf.data(), plainBuf.size());
+
+    aegis_sec::SignedLaunchTicket ticket{};
+    const bool parsed = aegis_sec::DeserializeLaunchTicket(raw, ticket);
+    aegis_sec::SecureZeroString(raw);
+    if (!parsed) {
+        CloseHandle(hPipe);
+        return false;
+    }
+
+    // 1. Verify server ECDSA P-256 signature against embedded public key
+    if (!aegis_sec::VerifyLaunchTicketSignature(ticket)) {
+        CloseHandle(hPipe);
+        return false;
+    }
+
+    // 2. Verify exact local hardware match (blocks ticket transfer across machines)
+    if (ticket.hwid != st.localHwid) {
+        CloseHandle(hPipe);
+        return false;
+    }
+
+    // 3. Verify ticket freshness (allow +/- 5 min clock skew for café PCs)
+    const int64_t nowSec = static_cast<int64_t>(std::time(nullptr));
+    if (nowSec > ticket.expiresAt + 300 || nowSec < ticket.issuedAt - 300) {
+        CloseHandle(hPipe);
+        return false;
+    }
+
+    // 4. Enforce pinned production server host
+    const std::string expectedHost = AEGIS_XOR("https://rosaegis.vercel.app");
+    if (ticket.apiBase != expectedHost || ticket.token.empty()) {
+        CloseHandle(hPipe);
+        return false;
+    }
+
+    // Send 2-byte ACK so Aegis.exe knows the ticket was received & verified cleanly
+    const char ack[2] = { 'O', 'K' };
+    DWORD ackWrote = 0;
+    WriteFile(hPipe, ack, 2, &ackWrote, nullptr);
+    FlushFileBuffers(hPipe);
+    CloseHandle(hPipe);
+
+    st.ticket = std::move(ticket);
+    st.authorized = true;
+    return true;
+#endif
+}
+
+inline void StartWatchdog(std::atomic<bool>* requestExitFlag) {
+    auto& st = detail::State();
+    if (!st.authorized) return;
+    st.stopFlag.store(false);
+
+    st.watchdog = std::thread([requestExitFlag]() {
+        aegis_sec::HideCurrentThreadFromDebugger();
+        auto& s = detail::State();
+        int ticks = 0;
+        int consecutiveNetFails = 0;
+        bool initialBeatDone = false;
+
+        while (!s.stopFlag.load()) {
+            for (int i = 0; i < 40 && !s.stopFlag.load(); ++i) Sleep(100);
+            if (s.stopFlag.load()) break;
+
+            // Every 4s: anti-debug + .text self-integrity check
+            std::string tamperReason;
+            if (aegis_sec::DetectDebuggerOrTamper(tamperReason)) {
+                ReportTamperAndDie("client_watchdog_tamper", tamperReason, requestExitFlag);
+                return;
+            }
+
+            ++ticks;
+#ifndef ROSESP_DEV_LOCAL_BYPASS
+            // Immediate live verification after ~8s, then every ~44s (11 ticks * 4s)
+            if ((!initialBeatDone && ticks >= 2) || (ticks >= 11)) {
+                initialBeatDone = true;
+                ticks = 0;
+
+                const std::string nonce = aegis_sec::GenerateNonceHex(16);
+                const std::string body =
+                    "{\"clientVersion\":\"" + std::string(ROSESP_VERSION_STR) +
+                    "\",\"nonce\":\"" + nonce + "\"}";
+                const auto resp = detail::PostJsonDirect(
+                    s.ticket.apiBase,
+                    AEGIS_XOR("/api/v1/license/heartbeat"),
+                    body,
+                    s.ticket.token);
+
+                if (!resp.transportOk) {
+                    ++consecutiveNetFails;
+                    if (consecutiveNetFails >= 4) {
+                        if (requestExitFlag) requestExitFlag->store(true);
+                        return;
+                    }
+                    continue;
+                }
+
+                consecutiveNetFails = 0;
+                if (resp.statusCode != 200) {
+                    // Session revoked, key expired, HWID reset, or maintenance mode -> exit cleanly
+                    if (requestExitFlag) requestExitFlag->store(true);
+                    return;
+                }
+
+                json_mini::Value root;
+                json_mini::Parser parser(resp.body);
+                if (!parser.Parse(root) || !root.IsObject() || !root.GetBool("ok", false)) {
+                    if (requestExitFlag) requestExitFlag->store(true);
+                    return;
+                }
+
+                const std::string respNonce = root.GetString("nonce");
+                const std::string sig = root.GetString("sig");
+                const std::string serverTime = root.GetString("serverTime");
+                const std::string expiresAt = root.GetString("expiresAt");
+                const std::string latestSha = root.GetString("latestSha256");
+                const std::string canonical =
+                    "HB|" + nonce + "|" + serverTime + "|" + s.ticket.sessionId + "|" +
+                    s.localHwid + "|" + (expiresAt.empty() ? std::string("LIFETIME") : expiresAt) +
+                    "|" + latestSha;
+                if (respNonce != nonce || !aegis_sec::VerifyServerSignatureP256(canonical, sig)) {
+                    ReportTamperAndDie("client_sig_forgery", "heartbeat_signature_mismatch", requestExitFlag);
+                    return;
+                }
+            }
+#endif
+        }
+    });
+}
+
+inline void Shutdown() {
+    auto& st = detail::State();
+    st.stopFlag.store(true);
+    if (st.watchdog.joinable()) {
+        st.watchdog.join();
+    }
+#ifndef ROSESP_DEV_LOCAL_BYPASS
+    if (st.authorized && !st.ticket.apiBase.empty() && !st.ticket.token.empty()) {
+        detail::PostJsonDirect(st.ticket.apiBase, AEGIS_XOR("/api/v1/license/logout"), "{}", st.ticket.token);
+    }
+#endif
+    aegis_sec::SecureZeroString(st.ticket.token);
+    aegis_sec::SecureZeroString(st.ticket.sessionId);
+    aegis_sec::SecureZeroString(st.ticket.ticketId);
+    aegis_sec::SecureZeroString(st.ticket.sig);
+    st.authorized = false;
+}
+
+} // namespace aegis_guard

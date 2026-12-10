@@ -1,0 +1,19 @@
+# Build outputs & binaries
+bin/
+build/
+*.exe
+*.obj
+*.pdb
+*.ilk
+*.lib
+*.exp
+*.dll
+
+# Logs & build capture
+*.log
+build_out.txt
+.mark
+
+# Backups
+*.bak
+*.bak-*
