@@ -156,12 +156,29 @@ inline void RejectNamedPipe(const std::wstring& pipeName, char code) {
     if (pipeName.empty()) return;
     HANDLE h = INVALID_HANDLE_VALUE;
     for (int attempt = 0; attempt < 10; ++attempt) {
-        h = CreateFileW(pipeName.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+        h = CreateFileW(pipeName.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
         if (h != INVALID_HANDLE_VALUE) break;
         if (GetLastError() == ERROR_PIPE_BUSY) WaitNamedPipeW(pipeName.c_str(), 150);
         else Sleep(80);
     }
     if (h == INVALID_HANDLE_VALUE) return;
+
+    // Drain the ticket frame before answering. Aegis.exe writes the frame and
+    // only then reads the ACK; a reject written first would be consumed as the
+    // first two bytes of the length prefix.
+    uint32_t frameLen = 0;
+    DWORD got = 0;
+    if (ReadFile(h, &frameLen, 4, &got, nullptr) && got == 4 && frameLen <= 65536) {
+        std::vector<uint8_t> discard(frameLen);
+        DWORD total = 0;
+        while (total < frameLen) {
+            DWORD chunk = 0;
+            if (!ReadFile(h, discard.data() + total, frameLen - total, &chunk, nullptr) || chunk == 0) break;
+            total += chunk;
+        }
+        SecureZeroMemory(discard.data(), discard.size());
+    }
+
     const char msg[2] = { 'E', code };
     DWORD wrote = 0;
     WriteFile(h, msg, 2, &wrote, nullptr);
@@ -267,7 +284,12 @@ inline bool InitializeAndAuthorize() {
             detail::ReadAndScrubEnvVar(detail::Utf8ToWide(AEGIS_XOR("AEGIS_SRV_OFFSET"))));
         if (!offStr.empty()) {
             const long long parsed = std::strtoll(offStr.c_str(), nullptr, 10);
-            if (parsed > -86400 && parsed < 86400) serverOffsetSec = static_cast<int64_t>(parsed);
+            // A dead CMOS battery can put a PC decades off, so the bound is
+            // deliberately wide. The value only shifts the freshness check on an
+            // already server-signed, HWID-bound ticket.
+            if (parsed > -1576800000LL && parsed < 1576800000LL) {
+                serverOffsetSec = static_cast<int64_t>(parsed);
+            }
         }
     }
 

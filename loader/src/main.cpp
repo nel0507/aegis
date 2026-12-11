@@ -2196,7 +2196,7 @@ bool LaunchExecutableInternal(
     // so its difference to this PC's clock is better than a cached status offset.
     if (ticket.issuedAt > 0) {
         const int64_t fromTicket = ticket.issuedAt - static_cast<int64_t>(std::time(nullptr));
-        if (fromTicket > -604800 && fromTicket < 604800) serverOffsetSec = fromTicket;
+        if (fromTicket > -1576800000LL && fromTicket < 1576800000LL) serverOffsetSec = fromTicket;
     }
     const std::wstring wOffset = Utf8ToWide(std::to_string(serverOffsetSec));
     SetEnvironmentVariableW(envOffVar.c_str(), wOffset.c_str());
