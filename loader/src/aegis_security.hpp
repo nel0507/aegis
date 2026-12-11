@@ -640,7 +640,18 @@ struct SignedLaunchTicket {
     int64_t expiresAt = 0;
     std::string sig;
     std::string apiBase;
+    std::string plan = "standard";
+    std::string planSig;
 };
+
+inline bool IsVipPlanString(const std::string& raw) {
+    std::string low;
+    low.reserve(raw.size());
+    for (unsigned char ch : raw) {
+        low.push_back(static_cast<char>(std::tolower(ch)));
+    }
+    return low == "vip" || low.find("vip") != std::string::npos;
+}
 
 inline bool VerifyLaunchTicketSignature(const SignedLaunchTicket& t) {
     if (t.ticketId.empty() || t.sessionId.empty() || t.hwid.empty() ||
@@ -653,10 +664,39 @@ inline bool VerifyLaunchTicketSignature(const SignedLaunchTicket& t) {
     return VerifyServerSignatureP256(canonical, t.sig);
 }
 
+inline bool VerifyLaunchTicketPlan(const SignedLaunchTicket& t) {
+    if ((t.plan != "standard" && t.plan != "vip") || t.planSig.size() != 128) {
+        return false;
+    }
+    if (t.ticketId.empty() || t.sessionId.empty() || t.hwid.empty() ||
+        t.nonce.empty() || t.issuedAt <= 0 || t.expiresAt <= t.issuedAt) {
+        return false;
+    }
+    const std::string canonical =
+        "PLAN|" + t.ticketId + "|" + t.sessionId + "|" + t.hwid + "|" +
+        t.nonce + "|" + t.plan + "|" + std::to_string(t.issuedAt) + "|" + std::to_string(t.expiresAt);
+    return VerifyServerSignatureP256(canonical, t.planSig);
+}
+
+inline bool VerifyHeartbeatPlan(const std::string& nonce,
+                                const std::string& serverTime,
+                                const std::string& sessionId,
+                                const std::string& hwid,
+                                const std::string& plan,
+                                const std::string& planSig) {
+    if ((plan != "standard" && plan != "vip") || planSig.size() != 128) {
+        return false;
+    }
+    const std::string canonical =
+        "HBPLAN|" + nonce + "|" + serverTime + "|" + sessionId + "|" + hwid + "|" + plan;
+    return VerifyServerSignatureP256(canonical, planSig);
+}
+
 inline std::string SerializeLaunchTicket(const SignedLaunchTicket& t) {
+    const std::string normPlan = (t.plan == "vip") ? "vip" : "standard";
     return t.ticketId + "\n" + t.sessionId + "\n" + t.token + "\n" + t.hwid + "\n" +
            t.nonce + "\n" + std::to_string(t.issuedAt) + "\n" + std::to_string(t.expiresAt) + "\n" +
-           t.sig + "\n" + t.apiBase + "\n";
+           t.sig + "\n" + t.apiBase + "\n" + normPlan + "\n" + t.planSig + "\n";
 }
 
 inline bool DeserializeLaunchTicket(const std::string& raw, SignedLaunchTicket& out) {
@@ -683,6 +723,13 @@ inline bool DeserializeLaunchTicket(const std::string& raw, SignedLaunchTicket& 
     }
     out.sig     = lines[7];
     out.apiBase = lines[8];
+    if (lines.size() >= 11) {
+        out.plan    = (lines[9] == "vip") ? "vip" : "standard";
+        out.planSig = lines[10];
+    } else {
+        out.plan = "standard";
+        out.planSig.clear();
+    }
     return true;
 }
 

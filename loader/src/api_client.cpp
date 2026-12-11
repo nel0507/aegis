@@ -417,6 +417,12 @@ AuthResult ApiClient::ParseVerifyResponse(const HttpResponse& resp, const std::s
     if (lic) {
         result.username = lic->GetString("username", "Licensed User");
         result.tier = lic->GetString("tier", "Standard");
+        const std::string rawPlan = lic->GetString("plan");
+        if (rawPlan == "vip" || rawPlan == "standard") {
+            result.plan = rawPlan;
+        } else {
+            result.plan = aegis_sec::IsVipPlanString(result.tier) ? "vip" : "standard";
+        }
         result.productSlug = lic->GetString("productSlug");
         result.productName = lic->GetString("productName");
         result.expiresAt = expiresAt;
@@ -618,6 +624,16 @@ HeartbeatResult ApiClient::SendHeartbeat(
     res.latestVersion = root.GetString("latestVersion");
     res.latestSha256 = latestSha;
     res.serverTime = serverTime;
+
+    const std::string hbPlan = root.GetString("plan");
+    const std::string hbPlanSig = root.GetString("planSig");
+    if (aegis_sec::VerifyHeartbeatPlan(nonce, serverTime, sessionId, hwid, hbPlan, hbPlanSig)) {
+        res.plan = hbPlan;
+        res.tier = root.GetString("tier", hbPlan == "vip" ? "VIP" : "Standard");
+    } else {
+        res.plan = "standard";
+        res.tier = "Standard";
+    }
     return res;
 }
 
@@ -655,6 +671,15 @@ bool ApiClient::RequestLaunchTicket(
     outTicket.expiresAt = root.GetInt("expiresAt", 0);
     outTicket.sig       = root.GetString("sig");
     outTicket.apiBase   = baseUrl_;
+    outTicket.plan      = root.GetString("plan", "standard");
+    outTicket.planSig   = root.GetString("planSig");
+    if (outTicket.plan != "vip" && outTicket.plan != "standard") {
+        outTicket.plan = "standard";
+    }
+    if (outTicket.plan == "vip" && !aegis_sec::VerifyLaunchTicketPlan(outTicket)) {
+        outTicket.plan = "standard";
+        outTicket.planSig.clear();
+    }
 
     if (outTicket.nonce != nonce || outTicket.sessionId != sessionId || outTicket.hwid != hwid ||
         !aegis_sec::VerifyLaunchTicketSignature(outTicket)) {

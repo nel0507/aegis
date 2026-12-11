@@ -126,6 +126,7 @@ struct LoaderState {
     std::string sessionId;
     std::string username;
     std::string tier;
+    std::string plan = "standard";
     std::string productSlug;
     std::string productName;
     std::string expiresAt;
@@ -1696,6 +1697,7 @@ void ApplySessionState(const aegis::AuthResult& res,
     g_state.sessionId = res.sessionId;
     g_state.username = res.username;
     g_state.tier = res.tier;
+    g_state.plan = (res.plan == "vip") ? "vip" : "standard";
     g_state.productSlug = res.productSlug;
     g_state.productName = res.productName;
     g_state.expiresAt = res.expiresAt;
@@ -2329,9 +2331,13 @@ void StartLaunchSequence() {
                 return;
             }
 
-            if (!hb.serverTime.empty()) {
+            if (!hb.serverTime.empty() || !hb.plan.empty()) {
                 std::lock_guard<std::mutex> lock(g_state.mtx);
-                SyncServerClock(hb.serverTime);
+                if (!hb.serverTime.empty()) SyncServerClock(hb.serverTime);
+                if (!hb.plan.empty()) {
+                    g_state.plan = (hb.plan == "vip") ? "vip" : "standard";
+                    if (!hb.tier.empty()) g_state.tier = hb.tier;
+                }
             }
 
             // Always verify cached binary integrity against server SHA-256 & version
@@ -2510,6 +2516,8 @@ void PerformLogout(bool notifyServer) {
             g_state.token.clear();
         }
         g_state.sessionId.clear();
+        g_state.tier.clear();
+        g_state.plan = "standard";
         g_state.authenticated = false;
         g_state.busy = false;
         g_state.progress = 0.0f;
@@ -2815,9 +2823,13 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR lpCmdLine, int) {
                             PushToast("Heartbeat connection issue — retrying...", 0);
                         }
                     } else {
-                        if (!hb.serverTime.empty()) {
+                        if (!hb.serverTime.empty() || !hb.plan.empty()) {
                             std::lock_guard<std::mutex> lock(g_state.mtx);
-                            SyncServerClock(hb.serverTime);
+                            if (!hb.serverTime.empty()) SyncServerClock(hb.serverTime);
+                            if (!hb.plan.empty()) {
+                                g_state.plan = (hb.plan == "vip") ? "vip" : "standard";
+                                if (!hb.tier.empty()) g_state.tier = hb.tier;
+                            }
                         }
                         if (hb.updateAvailable) {
                             aegis::ReleaseInfo rel;
@@ -3341,7 +3353,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR lpCmdLine, int) {
 #endif
         } else {
             // AUTHENTICATED DASHBOARD
-            std::string uname, tier, prodName, expStr, instVer;
+            std::string uname, tier, plan, prodName, expStr, instVer;
             std::string cloudMsg, cloudState;
             std::wstring instPath;
             bool isLife = false, cloudAuto = true;
@@ -3351,6 +3363,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR lpCmdLine, int) {
                 std::lock_guard<std::mutex> lock(g_state.mtx);
                 uname = g_state.username;
                 tier = g_state.tier;
+                plan = g_state.plan;
                 prodName = g_state.productName;
                 expStr = g_state.expiresAt;
                 isLife = g_state.lifetime;
@@ -3473,18 +3486,26 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR lpCmdLine, int) {
                 infoRow("SOFTWARE", prodName.empty() ? "Aegis Suite" : prodName,
                         ImVec4(0.88f, 0.88f, 0.92f, 1.0f));
 
-                // Tier row with sleek crimson pill badge
+                // Subscription Plan row with VIP gold vs Standard crimson pill badge
                 {
-                    const std::string tierLabel = tier.empty() ? "Standard" : tier;
+                    const bool isVipPlan = (plan == "vip") || aegis_sec::IsVipPlanString(tier);
+                    const std::string tierLabel = isVipPlan ? "VIP PLAN" : "STANDARD";
                     ImGui::PushFont(g_fontSmallSemi);
                     ImGui::SetCursorPos(ImVec2(kCardPadX, rowY + 1.0f));
-                    ImGui::TextDisabled("TIER");
+                    ImGui::TextDisabled("PLAN");
                     const float tw = ImGui::CalcTextSize(tierLabel.c_str()).x + 18.0f;
                     ImGui::PopFont();
-                    pill(tierLabel.c_str(),
-                         IM_COL32(255, 160, 174, 255), IM_COL32(52, 16, 26, 220),
-                         IM_COL32(244, 63, 94, 86),
-                         ImVec2(rightEdge - tw, rowY - 2.0f), tw);
+                    if (isVipPlan) {
+                        pill(tierLabel.c_str(),
+                             IM_COL32(252, 211, 77, 255), IM_COL32(62, 42, 12, 225),
+                             IM_COL32(245, 158, 11, 130),
+                             ImVec2(rightEdge - tw, rowY - 2.0f), tw);
+                    } else {
+                        pill(tierLabel.c_str(),
+                             IM_COL32(255, 160, 174, 255), IM_COL32(52, 16, 26, 220),
+                             IM_COL32(244, 63, 94, 86),
+                             ImVec2(rightEdge - tw, rowY - 2.0f), tw);
+                    }
                     rowY += 25.0f;
                 }
 
@@ -3819,25 +3840,45 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR lpCmdLine, int) {
                 hairline(42.0f);
 
                 ImGui::SetCursorPos(ImVec2(kCardPadX, 54.0f));
-                auto featureRow = [&](const char* label, int idx) {
+                const bool isVipPlan = (plan == "vip") || aegis_sec::IsVipPlanString(tier);
+                auto featureRow = [&](const char* label, int idx, int style = 0) {
+                    // style: 0 = standard crimson, 1 = VIP gold unlocked, 2 = locked muted
                     ImGui::SetCursorPosX(kCardPadX);
                     ImVec2 p = ImGui::GetCursorScreenPos();
                     float pulse = 0.70f + 0.30f * std::sin(animTime * 2.2f - static_cast<float>(idx) * 0.75f);
                     ImDrawList* rdl = ImGui::GetWindowDrawList();
-                    rdl->AddCircleFilled(ImVec2(p.x + 5.5f, p.y + 8.5f), 5.4f,
-                                         IM_COL32(239, 35, 60, static_cast<int>(54.0f * pulse)));
-                    rdl->AddCircleFilled(ImVec2(p.x + 5.5f, p.y + 8.5f), 2.6f, IM_COL32(244, 63, 94, 255));
+                    if (style == 1) {
+                        rdl->AddCircleFilled(ImVec2(p.x + 5.5f, p.y + 8.5f), 5.6f,
+                                             IM_COL32(245, 158, 11, static_cast<int>(64.0f * pulse)));
+                        rdl->AddCircleFilled(ImVec2(p.x + 5.5f, p.y + 8.5f), 2.7f, IM_COL32(252, 211, 77, 255));
+                    } else if (style == 2) {
+                        rdl->AddCircle(ImVec2(p.x + 5.5f, p.y + 8.5f), 2.8f, IM_COL32(115, 112, 130, 190), 12, 1.2f);
+                    } else {
+                        rdl->AddCircleFilled(ImVec2(p.x + 5.5f, p.y + 8.5f), 5.4f,
+                                             IM_COL32(239, 35, 60, static_cast<int>(54.0f * pulse)));
+                        rdl->AddCircleFilled(ImVec2(p.x + 5.5f, p.y + 8.5f), 2.6f, IM_COL32(244, 63, 94, 255));
+                    }
                     ImGui::Dummy(ImVec2(18.0f, 0.0f));
                     ImGui::SameLine(0, 0);
-                    ImGui::PushFont(g_fontRegular);
-                    ImGui::TextUnformatted(label);
+                    ImGui::PushFont(style == 1 ? g_fontSemi : g_fontRegular);
+                    if (style == 1) {
+                        ImGui::TextColored(ImVec4(0.99f, 0.84f, 0.34f, 1.0f), "%s", label);
+                    } else if (style == 2) {
+                        ImGui::TextColored(ImVec4(0.50f, 0.49f, 0.56f, 1.0f), "%s", label);
+                    } else {
+                        ImGui::TextUnformatted(label);
+                    }
                     ImGui::PopFont();
                     ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 3.0f);
                 };
-                featureRow("Aimbot, FOV Cone & Trigger Suite", 0);
-                featureRow("Player / Vehicle ESP, Skeleton & 2D Radar", 1);
-                featureRow("Stream-Proof Overlay & Capture Exclusion", 2);
-                featureRow("Cloud Settings Sync & SHA-256 Verified Updates", 3);
+                featureRow("Aimbot & Silent Aim", 0, 0);
+                featureRow("Player / Vehicle ESP, Skeleton & 2D Radar", 1, 0);
+                featureRow("Healer Speed & Stream-Proof Overlay", 2, 0);
+                if (isVipPlan) {
+                    featureRow("Telekill (VIP Plan Unlocked)", 3, 1);
+                } else {
+                    featureRow("Telekill (Requires VIP Plan)", 3, 2);
+                }
 
                 const float relY = ImGui::GetCursorPosY() + 4.0f;
                 hairline(relY);

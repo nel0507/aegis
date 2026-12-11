@@ -46,6 +46,7 @@ struct AuthResult {
     int heartbeatIntervalSec = 45;
     std::string username;
     std::string tier;
+    std::string plan = "standard";
     std::string productSlug;
     std::string productName;
     std::string expiresAt;
@@ -80,6 +81,8 @@ struct HeartbeatResult {
     bool ok = false;
     bool updateAvailable = false;
     bool mandatoryUpdate = false;
+    std::string plan = "standard";
+    std::string tier;
     std::string latestVersion;
     std::string latestSha256;
     std::string serverTime;
