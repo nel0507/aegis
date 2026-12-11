@@ -77,6 +77,7 @@ struct State {
 
     ImFont* bodyFont = nullptr;
     ImFont* titleFont = nullptr;
+    ID3D11ShaderResourceView* logoSrv = nullptr;
 
     // AEGIS ESP Modern Crimson Obsidian palette (all RGB channels > 0 so
     // LWA_COLORKEY RGB(0,0,0) never punches transparent holes in the shell).
@@ -223,37 +224,58 @@ inline void DrawAegisEmblem(ImDrawList* draw, const ImVec2& center, float size, 
     draw->AddRectFilled(tl, br, IM_COL32(28, 16, 22, 255), size * 0.24f);
     draw->AddRect(tl, br, IM_COL32(244, 63, 94, 85), size * 0.24f, 0, 1.1f);
 
-    // Geometric Aegis crimson shield polygon - the same five points, in the same
-    // order, with the same closing sixth vertex the loader draws in
-    // DrawAegisLogo(). Fixed crimson on purpose: the mark is identity, not theme.
-    ImVec2 shield[6] = {
-        { center.x,             center.y - r * 0.62f },
-        { center.x + r * 0.56f, center.y - r * 0.36f },
-        { center.x + r * 0.52f, center.y + r * 0.22f },
-        { center.x,             center.y + r * 0.66f },
-        { center.x - r * 0.52f, center.y + r * 0.22f },
-        { center.x - r * 0.56f, center.y - r * 0.36f },
-    };
-    draw->AddConvexPolyFilled(shield, 6, IM_COL32(220, 38, 38, 46));
-    draw->AddPolyline(shield, 6, IM_COL32(248, 113, 113, 255), ImDrawFlags_Closed, 1.9f);
+    const float pad = size * 0.14f;
+    const ImVec2 logoTl(tl.x + pad, tl.y + pad);
+    const ImVec2 logoBr(br.x - pad, br.y - pad);
+    const float logoSz = size - pad * 2.0f;
 
-    // Crisp inner 'A' chevron
-    const ImVec2 top(center.x, center.y - r * 0.28f);
-    const ImVec2 bl(center.x - r * 0.28f, center.y + r * 0.28f);
-    const ImVec2 brA(center.x + r * 0.28f, center.y + r * 0.28f);
-    draw->AddLine(top, bl, IM_COL32(252, 246, 248, 255), 2.1f);
-    draw->AddLine(top, brA, IM_COL32(252, 246, 248, 255), 2.1f);
-    draw->AddLine(ImVec2(center.x - r * 0.16f, center.y + r * 0.08f),
-                  ImVec2(center.x + r * 0.16f, center.y + r * 0.08f),
-                  IM_COL32(251, 113, 133, 255), 1.9f);
+    if (g_state.logoSrv) {
+        draw->AddImage(reinterpret_cast<ImTextureID>(g_state.logoSrv), logoTl, logoBr);
+    } else {
+        // Faceted crimson 'A' vector fallback matching the new Aegis brand mark.
+        auto pt = [&](float nx, float ny) -> ImVec2 {
+            return ImVec2(logoTl.x + nx * logoSz, logoTl.y + ny * logoSz);
+        };
+        ImVec2 leftArm[4]  = { pt(0.48f, 0.11f), pt(0.48f, 0.25f), pt(0.23f, 0.75f), pt(0.08f, 0.89f) };
+        ImVec2 leftIn[4]   = { pt(0.48f, 0.25f), pt(0.48f, 0.42f), pt(0.37f, 0.64f), pt(0.23f, 0.75f) };
+        ImVec2 bar[4]      = { pt(0.23f, 0.75f), pt(0.37f, 0.64f), pt(0.69f, 0.57f), pt(0.28f, 0.80f) };
+        ImVec2 rightTop[4] = { pt(0.52f, 0.11f), pt(0.76f, 0.53f), pt(0.70f, 0.55f), pt(0.52f, 0.25f) };
+        ImVec2 rightBot[4] = { pt(0.77f, 0.57f), pt(0.92f, 0.89f), pt(0.75f, 0.89f), pt(0.65f, 0.72f) };
+        draw->AddConvexPolyFilled(leftArm, 4, IM_COL32(235, 24, 52, 255));
+        draw->AddConvexPolyFilled(leftIn, 4, IM_COL32(128, 10, 28, 255));
+        draw->AddConvexPolyFilled(bar, 4, IM_COL32(215, 20, 48, 255));
+        draw->AddConvexPolyFilled(rightTop, 4, IM_COL32(235, 24, 52, 255));
+        draw->AddConvexPolyFilled(rightBot, 4, IM_COL32(196, 16, 42, 255));
+    }
 
-    // Crimson emblem status dot, top right - present on the loader mark.
+    // Crimson emblem status dot, top right.
     draw->AddCircleFilled(ImVec2(center.x + r * 0.62f, center.y - r * 0.62f),
                           size * 0.09f, IM_COL32(244, 63, 94, 255));
 }
 
+// Truncates to fit a pixel width, appending an ellipsis. Static buffer: the
+// caller consumes the result in the same draw pass that produced it.
+inline const char* FitTextToWidth(const char* text, float maxW)
+{
+    static char out[128];
+    if (!text || !text[0]) return "";
+    std::snprintf(out, sizeof(out), "%s", text);
+    if (maxW <= 0.0f) return out;
+    if (ImGui::CalcTextSize(out).x <= maxW) return out;
+
+    const size_t len = std::strlen(text);
+    size_t keep = len > 0 ? len - 1 : 0;
+    for (;;) {
+        std::snprintf(out, sizeof(out), "%.*s...", static_cast<int>(keep), text);
+        if (keep == 0 || ImGui::CalcTextSize(out).x <= maxW) break;
+        --keep;
+    }
+    return out;
+}
+
 inline void DrawWindowShell(ImDrawList* draw, const ImVec2& pos, const ImVec2& size,
                             const char* brandText, const char* statusLabel, const char* statusValue,
+                            const char* holderName, const char* licenceText,
                             bool isVipPlan = false)
 {
     const float rounding = ImGui::GetStyle().WindowRounding;
@@ -360,23 +382,57 @@ inline void DrawWindowShell(ImDrawList* draw, const ImVec2& pos, const ImVec2& s
         draw->AddText(tagMin + ImVec2(7.0f, 1.0f), g_state.accent_bright.to_u32(0.92f), planPill);
     }
 
-    // Sidebar bottom elevated live telemetry card
+    // Header telemetry, right-aligned: attach state and frame rate. Lives in
+    // the header rather than the sidebar card so the footer can carry the
+    // account identity the ticket asks for.
+    if (statusValue && statusValue[0]) {
+        const float hLeft = pos.x + sidebarW + 20.0f;
+        const float hRight = pos.x + size.x - 18.0f;
+        const ImVec2 vSz = ImGui::CalcTextSize(statusValue);
+        const float vx = (std::max)(hLeft, hRight - vSz.x);
+        const float vy = pos.y + (headerH - vSz.y) * 0.5f - 2.0f;
+        draw->PushClipRect(ImVec2(hLeft, pos.y + 2.0f), ImVec2(hRight + 2.0f, pos.y + headerH - 2.0f), true);
+        if (statusLabel && statusLabel[0]) {
+            const ImVec2 lSz = ImGui::CalcTextSize(statusLabel);
+            draw->AddText(ImVec2(vx - lSz.x - 10.0f, vy), g_state.text.to_u32(0.82f), statusLabel);
+        }
+        draw->AddText(ImVec2(vx, vy), g_state.text_disabled.to_u32(), statusValue);
+        draw->PopClipRect();
+    }
+
+    // Sidebar bottom identity card: account name on the first row, live
+    // licence countdown on the second. Both come from the loader through the
+    // inherited environment block and are display-only - the feature gate
+    // reads the ECDSA plan claim, never these strings.
     const ImVec2 footMin = pos + ImVec2(12.0f, size.y - 58.0f);
     const ImVec2 footMax = pos + ImVec2(sidebarW - 12.0f, size.y - 12.0f);
     draw->AddRectFilled(footMin, footMax, g_state.group_box_bg.to_u32(), 8.0f);
     draw->AddRect(footMin, footMax, g_state.border.to_u32(), 8.0f);
 
+    const float innerL = footMin.x + 11.0f;
+    const float innerR = footMax.x - 11.0f;
+
     // Expanding dual-ring live crimson pulse beacon
-    const ImVec2 dotPos(footMin.x + 15.0f, footMin.y + 14.0f);
+    const ImVec2 dotPos(innerL + 4.0f, footMin.y + 14.0f);
     const float wave = std::fmod(t * 0.85f, 1.0f);
     draw->AddCircle(dotPos, 3.6f + wave * 6.0f, g_state.accent_bright.to_u32((1.0f - wave) * 0.60f), 20, 1.2f);
     draw->AddCircleFilled(dotPos, 3.3f, g_state.accent_bright.to_u32(), 20);
 
-    draw->PushClipRect(footMin + ImVec2(4.0f, 2.0f), footMax - ImVec2(6.0f, 2.0f), true);
-    draw->AddText(ImVec2(footMin.x + 26.0f, footMin.y + 7.0f), g_state.text.to_u32(), brandText ? brandText : "AEGIS ESP");
-    draw->AddText(ImVec2(footMin.x + 11.0f, footMin.y + 24.0f), g_state.text_disabled.to_u32(), statusLabel ? statusLabel : "");
-    const float lblW = statusLabel ? ImGui::CalcTextSize(statusLabel).x : 0.0f;
-    draw->AddText(ImVec2(footMin.x + 11.0f + lblW, footMin.y + 24.0f), g_state.accent_bright.to_u32(), statusValue ? statusValue : "");
+    // Row 1: account name, clipped to the card so a long Discord handle can
+    // never spill over the border.
+    const float nameX = innerL + 14.0f;
+    const char* nameTxt = (holderName && holderName[0]) ? holderName
+                                                        : (brandText ? brandText : "AEGIS ESP");
+    draw->AddText(ImVec2(nameX, footMin.y + 6.0f), g_state.text.to_u32(),
+                  FitTextToWidth(nameTxt, innerR - nameX));
+
+    // Row 2: license countdown, crimson while it runs.
+    const char* licTxt = (licenceText && licenceText[0]) ? licenceText : "--";
+    draw->AddText(ImVec2(innerL, footMin.y + 25.0f), g_state.text_disabled.to_u32(), "LICENSE");
+    const float licLblW = ImGui::CalcTextSize("LICENSE").x;
+    const float licX = innerL + licLblW + 7.0f;
+    draw->AddText(ImVec2(licX, footMin.y + 25.0f), g_state.accent_bright.to_u32(0.92f),
+                  FitTextToWidth(licTxt, innerR - licX));
 
     // Subtle animated heartbeat activity line along bottom edge of footer card
     const float lineW = footMax.x - footMin.x - 16.0f;

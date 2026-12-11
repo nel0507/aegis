@@ -214,8 +214,10 @@ int Run(const wchar_t* processName)
                     g_espToggleKeyHeld = true;
                 }
                 else if (g_bindTarget == 10) {
-                    settings.fastDropKey = bound;
-                    g_fastDropKeyHeld = true;
+                    if (FeatureAllowed(kFeatFastDrop)) {
+                        settings.fastDropKey = bound;
+                        g_fastDropKeyHeld = true;
+                    }
                 }
                 else if (g_bindTarget == 11) {
                     const bool taken = bound == settings.menuKey || bound == settings.exitKey ||
@@ -443,10 +445,33 @@ int Run(const wchar_t* processName)
             g_espToggleKeyHeld = espKeyDown || g_bindArmed;
         }
 
+        // Plan locks, once per frame and before any toggle or physics path
+        // reads the flags. The claim is ECDSA-signed and re-verified on every
+        // heartbeat, so a licence that drops from VIP to Standard mid-session
+        // loses both features here instead of at the next restart - and a
+        // rosesp.ini carrying a VIP config on a Standard account gets cleared
+        // on its first frame without ever being saved back.
+        {
+            if (!FeatureAllowed(kFeatFastDrop) && settings.fastDropArmed) {
+                settings.fastDropArmed = false;
+                DisarmFastDropHook(settings);
+                FastDropReleaseInputs("plan lock");
+                g_fastDropActive = false;
+                std::printf("fast drop locked (standard plan)\n");
+            }
+            if (!FeatureAllowed(kFeatTelekill) && settings.telekillEnabled) {
+                settings.telekillEnabled = false;
+                ResetTelekill(false, 0);
+                std::printf("telekill locked (standard plan)\n");
+            }
+            RefreshLicenceText();
+        }
+
         // Fast Drop toggle (default F7). Active only in Toggle mode; in Hold
         // mode the key drives ApplyForceDrop while physically held down.
         {
             const bool dropKeyDown = !g_bindArmed && !settings.fastDropHoldMode &&
+                                     FeatureAllowed(kFeatFastDrop) &&
                                      settings.fastDropKey != 0 &&
                                      ((GetAsyncKeyState(settings.fastDropKey) & 0x8000) != 0);
             if (dropKeyDown && !g_fastDropKeyHeld) {
@@ -937,26 +962,28 @@ int Run(const wchar_t* processName)
                     SaveConfig(settings);
                 }
             } else if (g_bindTarget == 10) {
-                // Same conflict rule as the ESP key. Also refuses the ESP key
-                // itself, so F1 cannot mean two switches at once.
-                const bool taken = bound == settings.menuKey || bound == settings.exitKey ||
-                                   bound == settings.aimToggleKey ||
-                                   bound == settings.silentToggleKey ||
-                                   bound == settings.screenshotKey ||
-                                   bound == settings.friendKey ||
-                                   bound == settings.aimKey ||
-                                   bound == settings.silentAimKey ||
-                                   bound == settings.espToggleKey ||
-                                   bound == settings.fastSpeedKey;
-                if (taken) {
-                    std::printf("force down key %s already drives another action - kept %s\n",
-                                KeyName(bound), KeyName(settings.fastDropKey));
-                } else {
-                    settings.fastDropKey = bound;
-                    g_fastDropKeyHeld = true;
-                    std::printf("force down key bound to %s (0x%02X)\n",
-                                KeyName(bound), bound);
-                    SaveConfig(settings);
+                if (FeatureAllowed(kFeatFastDrop)) {
+                    // Same conflict rule as the ESP key. Also refuses the ESP key
+                    // itself, so F1 cannot mean two switches at once.
+                    const bool taken = bound == settings.menuKey || bound == settings.exitKey ||
+                                       bound == settings.aimToggleKey ||
+                                       bound == settings.silentToggleKey ||
+                                       bound == settings.screenshotKey ||
+                                       bound == settings.friendKey ||
+                                       bound == settings.aimKey ||
+                                       bound == settings.silentAimKey ||
+                                       bound == settings.espToggleKey ||
+                                       bound == settings.fastSpeedKey;
+                    if (taken) {
+                        std::printf("force down key %s already drives another action - kept %s\n",
+                                    KeyName(bound), KeyName(settings.fastDropKey));
+                    } else {
+                        settings.fastDropKey = bound;
+                        g_fastDropKeyHeld = true;
+                        std::printf("force down key bound to %s (0x%02X)\n",
+                                    KeyName(bound), bound);
+                        SaveConfig(settings);
+                    }
                 }
             } else if (g_bindTarget == 11) {
                 const bool taken = bound == settings.menuKey || bound == settings.exitKey ||

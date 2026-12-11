@@ -124,8 +124,8 @@ bool SaveConfigToPath(const Settings& s, const std::string& path)
     std::fprintf(f, "exit_key %d\n", VK_END);
     std::fprintf(f, "screenshot_key %d\n", s.screenshotKey);
     std::fprintf(f, "esp_toggle_key %d\n", s.espToggleKey);
-    std::fprintf(f, "no_fall_damage %d\n", s.noFallDamage ? 1 : 0);
-    std::fprintf(f, "fast_drop_armed %d\n", s.fastDropArmed ? 1 : 0);
+    std::fprintf(f, "no_fall_damage %d\n", (FeatureAllowed(kFeatFastDrop) && s.noFallDamage) ? 1 : 0);
+    std::fprintf(f, "fast_drop_armed %d\n", (FeatureAllowed(kFeatFastDrop) && s.fastDropArmed) ? 1 : 0);
     std::fprintf(f, "fast_drop_key %d\n", s.fastDropKey);
     std::fprintf(f, "fast_drop_speed %.3f\n", static_cast<double>(s.fastDropSpeedMult));
     std::fprintf(f, "fast_drop_canopy %d\n", s.fastDropCanopy ? 1 : 0);
@@ -509,6 +509,11 @@ void ApplyConfigPreset(Settings& s, int preset, bool preserveBindsAndFriends = t
     } else {
         SetFriendSpec(s.friendSpec);
     }
+
+    if (!FeatureAllowed(kFeatFastDrop))
+        s.fastDropArmed = false;
+    if (!FeatureAllowed(kFeatTelekill))
+        s.telekillEnabled = false;
 }
 
 bool LoadConfigFromPath(Settings& s, const std::string& path, bool createDefaultIfMissing)
@@ -608,7 +613,7 @@ bool LoadConfigFromPath(Settings& s, const std::string& path, bool createDefault
         if (std::strcmp(key, "fast_drop_armed") == 0) {
             int v = 0;
             if (std::fscanf(f, "%d", &v) == 1)
-                s.fastDropArmed = v != 0;
+                s.fastDropArmed = (v != 0) && FeatureAllowed(kFeatFastDrop);
             continue;
         }
         if (std::strcmp(key, "fast_drop_key") == 0) {
@@ -1203,7 +1208,9 @@ bool LoadConfigFromPath(Settings& s, const std::string& path, bool createDefault
         s.aimbot = true;
     if (!sawSilentAim)
         s.silentAim = true;
-    if (!aegis_guard::IsVipPlan())
+    if (!FeatureAllowed(kFeatFastDrop))
+        s.fastDropArmed = false;
+    if (!FeatureAllowed(kFeatTelekill))
         s.telekillEnabled = false;
     return true;
 }

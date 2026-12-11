@@ -917,7 +917,7 @@ void RenderFrame(Overlay& ov, Settings& settings, const Camera& cam,
         if (settings.silentAim)        appendTag("SILENT");
         if (aegis_guard::IsVipPlan() && settings.telekillEnabled) appendTag("TK");
         if (settings.enabled)          appendTag("ESP");
-        if (settings.fastDropArmed)    appendTag("DROP");
+        if (FeatureAllowed(kFeatFastDrop) && settings.fastDropArmed) appendTag("DROP");
         if (settings.fastSpeedEnabled) appendTag("HEALER");
 
         watermarkBottomY = nl::DrawAegisWatermark(
@@ -973,7 +973,10 @@ void RenderFrame(Overlay& ov, Settings& settings, const Camera& cam,
             std::snprintf(fpsBuf, sizeof(fpsBuf), "%s | %.0f fps",
                           g_attachStatus,
                           static_cast<double>(ImGui::GetIO().Framerate));
+            const auto& ident = Identity();
             nl::DrawWindowShell(wdl, pos, size, "AEGIS ESP", "", fpsBuf,
+                                ident.holder.empty() ? "Licensed User" : ident.holder.c_str(),
+                                ident.licence.c_str(),
                                 aegis_guard::IsVipPlan());
 
             // Sidebar navigation (grouped cleanly by category with live emerald activity dots)
@@ -981,6 +984,16 @@ void RenderFrame(Overlay& ov, Settings& settings, const Camera& cam,
             ImGui::BeginChild("##nl_sidebar", ImVec2(170.0f, size.y - 134.0f));
             {
                 const bool isVipPlan = aegis_guard::IsVipPlan();
+
+                // A VIP licence that expires mid-session - or a downgrade the
+                // heartbeat picks up - can leave the menu parked on a tab the
+                // account no longer owns. Move it before the rail is built so
+                // the highlight never lands on a lock.
+                if (!isVipPlan && (nl::g_state.tab == 7 || nl::g_state.tab == 10)) {
+                    nl::g_state.tab = 0;
+                    nl::g_state.subRailPrimed = false;
+                }
+
                 const bool combatTab = (nl::g_state.tab == 0 || nl::g_state.tab == 1 || nl::g_state.tab == 10);
                 const bool visualTab = (nl::g_state.tab >= 2 && nl::g_state.tab <= 5);
                 const bool moveTab   = (nl::g_state.tab == 7 || nl::g_state.tab == 8);
@@ -1000,12 +1013,14 @@ void RenderFrame(Overlay& ov, Settings& settings, const Camera& cam,
                     nl::g_state.anim = 0.0f;
                     if (!combatTab) nl::g_state.subRailPrimed = false;
                 }
-                if (nl::Tab(NL_ICON_BOLT, isVipPlan ? "Telekill" : "Telekill [VIP]",
-                            nl::g_state.tab == 10, isVipPlan && settings.telekillEnabled)
-                    && nl::g_state.tab != 10) {
-                    nl::g_state.tab = 10;
-                    nl::g_state.anim = 0.0f;
-                    if (!combatTab) nl::g_state.subRailPrimed = false;
+                if (isVipPlan) {
+                    if (nl::Tab(NL_ICON_BOLT, "Telekill", nl::g_state.tab == 10,
+                                settings.telekillEnabled)
+                        && nl::g_state.tab != 10) {
+                        nl::g_state.tab = 10;
+                        nl::g_state.anim = 0.0f;
+                        if (!combatTab) nl::g_state.subRailPrimed = false;
+                    }
                 }
 
                 ImGui::Spacing();
@@ -1043,11 +1058,13 @@ void RenderFrame(Overlay& ov, Settings& settings, const Camera& cam,
                 ImGui::Spacing();
 
                 nl::GroupTitle("MOVEMENT");
-                if (nl::Tab(NL_ICON_BOLT, "Fast Drop", nl::g_state.tab == 7, settings.fastDropArmed)
-                    && nl::g_state.tab != 7) {
-                    nl::g_state.tab = 7;
-                    nl::g_state.anim = 0.0f;
-                    if (!moveTab) nl::g_state.subRailPrimed = false;
+                if (isVipPlan) {
+                    if (nl::Tab(NL_ICON_BOLT, "Fast Drop", nl::g_state.tab == 7, settings.fastDropArmed)
+                        && nl::g_state.tab != 7) {
+                        nl::g_state.tab = 7;
+                        nl::g_state.anim = 0.0f;
+                        if (!moveTab) nl::g_state.subRailPrimed = false;
+                    }
                 }
                 if (nl::Tab(NL_ICON_SLIDERS_H, "Healer Speed", nl::g_state.tab == 8,
                             settings.fastSpeedEnabled)
@@ -1090,8 +1107,10 @@ void RenderFrame(Overlay& ov, Settings& settings, const Camera& cam,
 
             ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(0.0f, 0.0f));
             ImGui::SetCursorPos(ImVec2(322.0f, 17.0f));
+            const bool planVip = aegis_guard::IsVipPlan();
             const float subBarW = (nl::g_state.tab >= 2 && nl::g_state.tab <= 5) ? 356.0f
-                                : (nl::g_state.tab == 0 || nl::g_state.tab == 1 || nl::g_state.tab == 10) ? 316.0f
+                                : (nl::g_state.tab == 0 || nl::g_state.tab == 1 || nl::g_state.tab == 10)
+                                      ? (planVip ? 316.0f : 212.0f)
                                 : 248.0f;
             ImGui::BeginChild("##nl_subtabs", ImVec2(subBarW, 28.0f), ImGuiChildFlags_None,
                               ImGuiWindowFlags_NoScrollbar);
@@ -1103,23 +1122,28 @@ void RenderFrame(Overlay& ov, Settings& settings, const Camera& cam,
                              nl::g_state.border.to_u32(), 6.0f);
 
                 if (nl::g_state.tab == 0 || nl::g_state.tab == 1 || nl::g_state.tab == 10) {
-                    if (nl::Subtab("Aimbot", nl::g_state.tab == 0, 3, ImDrawFlags_RoundCornersLeft)
+                    const int combatCount = planVip ? 3 : 2;
+                    if (nl::Subtab("Aimbot", nl::g_state.tab == 0, combatCount,
+                                   ImDrawFlags_RoundCornersLeft)
                         && nl::g_state.tab != 0) {
                         nl::g_state.tab = 0;
                         nl::g_state.anim = 0.0f;
                     }
                     ImGui::SameLine();
-                    if (nl::Subtab("Silent Aim", nl::g_state.tab == 1, 3, ImDrawFlags_None)
+                    if (nl::Subtab("Silent Aim", nl::g_state.tab == 1, combatCount,
+                                   planVip ? ImDrawFlags_None : ImDrawFlags_RoundCornersRight)
                         && nl::g_state.tab != 1) {
                         nl::g_state.tab = 1;
                         nl::g_state.anim = 0.0f;
                     }
-                    ImGui::SameLine();
-                    if (nl::Subtab(aegis_guard::IsVipPlan() ? "Telekill" : "Telekill (VIP)",
-                                   nl::g_state.tab == 10, 3, ImDrawFlags_RoundCornersRight)
-                        && nl::g_state.tab != 10) {
-                        nl::g_state.tab = 10;
-                        nl::g_state.anim = 0.0f;
+                    if (planVip) {
+                        ImGui::SameLine();
+                        if (nl::Subtab("Telekill", nl::g_state.tab == 10, combatCount,
+                                       ImDrawFlags_RoundCornersRight)
+                            && nl::g_state.tab != 10) {
+                            nl::g_state.tab = 10;
+                            nl::g_state.anim = 0.0f;
+                        }
                     }
                 } else if (nl::g_state.tab >= 2 && nl::g_state.tab <= 5) {
                     const char* visNames[4] = { "Player ESP", "HUD & Radar", "Players", "Colors" };
@@ -1137,18 +1161,28 @@ void RenderFrame(Overlay& ov, Settings& settings, const Camera& cam,
                             ImGui::SameLine();
                     }
                 } else if (nl::g_state.tab == 7 || nl::g_state.tab == 8) {
-                    if (nl::Subtab("Fast Drop", nl::g_state.tab == 7, 2,
-                                   ImDrawFlags_RoundCornersLeft)
-                        && nl::g_state.tab != 7) {
-                        nl::g_state.tab = 7;
-                        nl::g_state.anim = 0.0f;
-                    }
-                    ImGui::SameLine();
-                    if (nl::Subtab("Healer Speed", nl::g_state.tab == 8, 2,
-                                   ImDrawFlags_RoundCornersRight)
-                        && nl::g_state.tab != 8) {
-                        nl::g_state.tab = 8;
-                        nl::g_state.anim = 0.0f;
+                    if (!planVip) {
+                        // Standard keeps the movement rail, just without the
+                        // second tab it does not own.
+                        if (nl::Subtab("Healer Speed", true, 1, ImDrawFlags_RoundCornersAll)
+                            && nl::g_state.tab != 8) {
+                            nl::g_state.tab = 8;
+                            nl::g_state.anim = 0.0f;
+                        }
+                    } else {
+                        if (nl::Subtab("Fast Drop", nl::g_state.tab == 7, 2,
+                                       ImDrawFlags_RoundCornersLeft)
+                            && nl::g_state.tab != 7) {
+                            nl::g_state.tab = 7;
+                            nl::g_state.anim = 0.0f;
+                        }
+                        ImGui::SameLine();
+                        if (nl::Subtab("Healer Speed", nl::g_state.tab == 8, 2,
+                                       ImDrawFlags_RoundCornersRight)
+                            && nl::g_state.tab != 8) {
+                            nl::g_state.tab = 8;
+                            nl::g_state.anim = 0.0f;
+                        }
                     }
                 } else {
                     if (nl::Subtab("Settings", nl::g_state.tab == 6, 2,
@@ -1432,8 +1466,9 @@ void RenderFrame(Overlay& ov, Settings& settings, const Camera& cam,
                 // ===========================================================
                 case 10: {
                     const bool isVip = aegis_guard::IsVipPlan();
+                    settings.telekillEnabled = settings.telekillEnabled && isVip;
                     if (!isVip) {
-                        settings.telekillEnabled = false;
+                        ResetTelekill(false, menuNowMs);
                         nl::GroupBox(NL_ICON_SHIELD_ALT " VIP Feature Locked", ImVec2(colW * 2.0f + ImGui::GetStyle().ItemSpacing.x, colH));
                         {
                             ImGui::Spacing();
@@ -1447,11 +1482,11 @@ void RenderFrame(Overlay& ov, Settings& settings, const Camera& cam,
                             ImGui::Spacing();
                             ImGui::BulletText("Aimbot & Silent Aim");
                             ImGui::BulletText("Player / Vehicle ESP & 2D Radar");
-                            ImGui::BulletText("Healer Speed & Fast Drop");
+                            ImGui::BulletText("Healer Speed");
                             ImGui::BulletText("Stream Proof Overlay");
                             ImGui::Spacing();
                             ImGui::TextDisabled(
-                                "Upgrade your account license to VIP to unlock Telekill.");
+                                "Fast Drop and Telekill are VIP only. Upgrade the account license to unlock them.");
                         }
                         nl::EndGroupBox();
                         break;
@@ -1883,6 +1918,27 @@ void RenderFrame(Overlay& ov, Settings& settings, const Camera& cam,
                 // Tab 7: MOVEMENT -> Fast Drop
                 // ===========================================================
                 case 7: {
+                    if (!FeatureAllowed(kFeatFastDrop)) {
+                        settings.fastDropArmed = false;
+                        DisarmFastDropHook(settings);
+                        FastDropReleaseInputs("plan lock");
+                        g_fastDropActive = false;
+                        nl::GroupBox(NL_ICON_SHIELD_ALT " VIP Feature Locked", ImVec2(colW * 2.0f + ImGui::GetStyle().ItemSpacing.x, colH));
+                        {
+                            ImGui::Spacing();
+                            ImGui::TextColored(ImVec4(0.99f, 0.84f, 0.34f, 1.0f),
+                                               "FAST DROP REQUIRES THE VIP PLAN");
+                            ImGui::Spacing();
+                            nl::Separator();
+                            ImGui::Spacing();
+                            ImGui::TextDisabled(
+                                "Upgrade the account license to VIP to unlock it. A config carrying "
+                                "fast_drop settings is cleared the next time the licence is checked.");
+                        }
+                        nl::EndGroupBox();
+                        break;
+                    }
+
                     nl::GroupBox(NL_ICON_BOLT " Fast Drop", ImVec2(colW, colH));
                     {
                         if (nl::Checkbox("Enable Fast Drop", &settings.fastDropArmed)) {
@@ -2200,25 +2256,37 @@ void RenderFrame(Overlay& ov, Settings& settings, const Camera& cam,
 
                         if (nl::PresetCard("##preset_best",
                                            "Best Config", "RECOMMENDED",
-                                           "Corner ESP + Skeleton + HP + Vis colors +"
-                                            " Threat HUD. Crown Aimbot (6 deg) + Silent"
-                                             " Aim (8 deg, 100%) + Fast Drop 2.5x.",
+                                           planVip
+                                               ? "Corner ESP + Skeleton + HP + Vis colors +"
+                                                 " Threat HUD. Crown Aimbot (6 deg) + Silent"
+                                                 " Aim (8 deg, 100%) + Fast Drop 2.5x."
+                                               : "Corner ESP + Skeleton + HP + Vis colors +"
+                                                 " Threat HUD. Crown Aimbot (6 deg) + Silent"
+                                                 " Aim (8 deg, 100%).",
                                            settings.activeConfigPreset == 0, true)) {
                             applyPresetFromCard(0);
                         }
                         if (nl::PresetCard("##preset_legit",
                                            "Legit / Low-Profile", "STEALTH",
-                                           "Clean Corner Box + HP + Vis colors only."
-                                            " Smooth Head Aimbot (4.5 deg) + 75% Silent"
-                                             " Aim (5 deg) + gentle Drop.",
+                                           planVip
+                                               ? "Clean Corner Box + HP + Vis colors only."
+                                                 " Smooth Head Aimbot (4.5 deg) + 75% Silent"
+                                                 " Aim (5 deg) + gentle Drop."
+                                               : "Clean Corner Box + HP + Vis colors only."
+                                                 " Smooth Head Aimbot (4.5 deg) + 75% Silent"
+                                                 " Aim (5 deg).",
                                            settings.activeConfigPreset == 1, false)) {
                             applyPresetFromCard(1);
                         }
                         if (nl::PresetCard("##preset_aggr",
                                            "Aggressive", "MAX INTEL",
-                                           "Full ESP + Radar + Snaplines + Lasers."
-                                            " Snappy Crown Aimbot (12 deg, LMB) + 15 deg"
-                                             " Silent Aim + Fast Drop 4x & Speed 2x.",
+                                           planVip
+                                               ? "Full ESP + Radar + Snaplines + Lasers."
+                                                 " Snappy Crown Aimbot (12 deg, LMB) + 15 deg"
+                                                 " Silent Aim + Fast Drop 4x & Speed 2x."
+                                               : "Full ESP + Radar + Snaplines + Lasers."
+                                                 " Snappy Crown Aimbot (12 deg, LMB) + 15 deg"
+                                                 " Silent Aim + Healer Speed 2x.",
                                            settings.activeConfigPreset == 2, false)) {
                             applyPresetFromCard(2);
                         }
@@ -2271,10 +2339,20 @@ void RenderFrame(Overlay& ov, Settings& settings, const Camera& cam,
                                             settings.silentAim ? "ON" : "OFF",
                                             static_cast<double>(settings.silentAimFov),
                                             settings.silentAimHitChance);
-                        ImGui::TextDisabled("Movement: Drop %s (%.1fx) | Speed %s",
-                                            settings.fastDropArmed ? "ON" : "OFF",
-                                            static_cast<double>(settings.fastDropSpeedMult),
-                                            settings.fastSpeedEnabled ? "ON" : "OFF");
+                        if (FeatureAllowed(kFeatFastDrop)) {
+                            ImGui::TextDisabled("Movement: Drop %s (%.1fx) | Speed %s",
+                                                settings.fastDropArmed ? "ON" : "OFF",
+                                                static_cast<double>(settings.fastDropSpeedMult),
+                                                settings.fastSpeedEnabled ? "ON" : "OFF");
+                        } else {
+                            ImGui::TextDisabled("Movement: Healer Speed %s (%.2fx)",
+                                                settings.fastSpeedEnabled ? "ON" : "OFF",
+                                                static_cast<double>(settings.fastSpeedMult));
+                        }
+                        if (FeatureAllowed(kFeatTelekill)) {
+                            ImGui::TextDisabled("Telekill: %s",
+                                                settings.telekillEnabled ? "ON" : "OFF");
+                        }
 
                         nl::Separator();
                         nl::SectionHeader("Custom Slots",

@@ -106,7 +106,7 @@ struct LoaderState {
     std::mutex mtx;
     std::mutex toastMtx;
     std::string apiBaseUrl = "https://rosaegis.vercel.app";
-    std::string loaderVersion = "1.6.2";
+    std::string loaderVersion = "1.6.4";
     std::string hwid;
 
     // Server status
@@ -745,6 +745,47 @@ std::string FormatExpiryText(const std::string& isoUtc, bool lifetime, long long
     return std::string(dateBuf) + remBuf;
 }
 
+// Compact remaining duration for pills and headers ("Lifetime", "14d 6h left", "Expired").
+std::string FormatRemainingShort(const std::string& isoUtc, bool lifetime, long long serverOffsetSec, ImVec4& outColor) {
+    if (lifetime || isoUtc.empty()) {
+        outColor = ImVec4(0.16f, 0.84f, 0.56f, 1.0f);
+        return "Lifetime";
+    }
+    const std::time_t expTime = ParseIsoUtcEpoch(isoUtc);
+    const std::time_t nowTime = std::time(nullptr) + static_cast<std::time_t>(serverOffsetSec);
+    if (expTime <= 0) {
+        outColor = ImVec4(0.75f, 0.80f, 0.90f, 1.0f);
+        return isoUtc.substr(0, 10);
+    }
+    const long long diffSec = static_cast<long long>(expTime - nowTime);
+    if (diffSec <= 0) {
+        outColor = ImVec4(0.98f, 0.35f, 0.35f, 1.0f);
+        return "Expired";
+    }
+    const long long days = diffSec / 86400;
+    const long long hours = (diffSec % 86400) / 3600;
+    const long long mins = (diffSec % 3600) / 60;
+    if (days >= 7)      outColor = ImVec4(0.16f, 0.84f, 0.56f, 1.0f);
+    else if (days >= 1) outColor = ImVec4(0.96f, 0.65f, 0.18f, 1.0f);
+    else                outColor = ImVec4(0.98f, 0.38f, 0.38f, 1.0f);
+    char buf[48] = {};
+    if (days > 0)       std::snprintf(buf, sizeof(buf), "%lldd %lldh left", days, hours);
+    else if (hours > 0) std::snprintf(buf, sizeof(buf), "%lldh %lldm left", hours, mins);
+    else                std::snprintf(buf, sizeof(buf), "%lldm left", std::max(1LL, mins));
+    return buf;
+}
+
+// Whole seconds left on the licence, or -1 for a lifetime licence. This is
+// what the loader hands the runtime so the in-game menu footer can tick its
+// own countdown without either process needing the other's clock.
+long long RemainingSeconds(const std::string& isoUtc, bool lifetime, long long serverOffsetSec) {
+    if (lifetime) return -1;
+    const std::time_t expTime = ParseIsoUtcEpoch(isoUtc);
+    if (expTime <= 0) return 0;
+    return static_cast<long long>(expTime) -
+           static_cast<long long>(std::time(nullptr) + serverOffsetSec);
+}
+
 std::wstring GetAppDataDir() {
     PWSTR path = nullptr;
     std::wstring dir = L".\\AegisData";
@@ -1209,7 +1250,7 @@ void LoadConfig() {
     // Production builds lock the verified HTTPS server endpoint (encrypted at compile time)
     // so loader.ini or registry edits cannot redirect license auth to a fake local server.
     g_state.apiBaseUrl = AEGIS_XOR("https://rosaegis.vercel.app");
-    g_state.loaderVersion = "1.6.2";
+    g_state.loaderVersion = "1.6.4";
 #else
     wchar_t exePath[MAX_PATH] = {};
     GetModuleFileNameW(nullptr, exePath, MAX_PATH);
@@ -2142,6 +2183,25 @@ bool LaunchExecutableInternal(
     SetEnvironmentVariableW(envPipeVar.c_str(), pipeName.c_str());
     SetEnvironmentVariableW(envKeyVar.c_str(), wKeyHex.c_str());
 
+    // Display-only identity for the runtime's menu footer: the account name
+    // and the whole seconds left on the licence (-1 for lifetime). Never
+    // signed and never consulted by the feature gate - the plan claim in the
+    // launch ticket is what Fast Drop and Telekill hang off.
+    const std::wstring envHolderVar = Utf8ToWide(AEGIS_XOR("AEGIS_HOLDER"));
+    const std::wstring envRemainVar = Utf8ToWide(AEGIS_XOR("AEGIS_LIC_REMAIN"));
+    {
+        std::string holder, remain;
+        {
+            std::lock_guard<std::mutex> lock(g_state.mtx);
+            holder = g_state.username;
+            remain = std::to_string(
+                RemainingSeconds(g_state.expiresAt, g_state.lifetime,
+                                 g_state.serverTimeOffsetSec));
+        }
+        SetEnvironmentVariableW(envHolderVar.c_str(), Utf8ToWide(holder).c_str());
+        SetEnvironmentVariableW(envRemainVar.c_str(), Utf8ToWide(remain).c_str());
+    }
+
     BOOL created = CreateProcessW(
         exePath.c_str(),
         cmdBuf.data(),
@@ -2156,6 +2216,8 @@ bool LaunchExecutableInternal(
 
     SetEnvironmentVariableW(envPipeVar.c_str(), nullptr);
     SetEnvironmentVariableW(envKeyVar.c_str(), nullptr);
+    SetEnvironmentVariableW(envHolderVar.c_str(), nullptr);
+    SetEnvironmentVariableW(envRemainVar.c_str(), nullptr);
 
     if (!created) {
         CancelIo(hPipe);
@@ -2913,7 +2975,9 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR lpCmdLine, int) {
         bool loaderUpdating = false, loaderUpdateOk = false;
         float progress = 0.0f, launchProg = 0.0f, loaderUpdateProg = 0.0f;
         int ping = 0;
-        std::string busyLabel, inlineErr, launchStage, loaderUpdateStage, titleUsername;
+        std::string busyLabel, inlineErr, launchStage, loaderUpdateStage, titleUsername, titleExpires;
+        bool titleLifetime = false;
+        long long titleOffset = 0;
         {
             std::lock_guard<std::mutex> lock(g_state.mtx);
             loaded = g_state.statusLoaded;
@@ -2935,6 +2999,9 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR lpCmdLine, int) {
             loaderUpdateProg = g_state.loaderUpdateProgress;
             loaderUpdateStage = g_state.loaderUpdateStage;
             titleUsername = g_state.username;
+            titleExpires = g_state.expiresAt;
+            titleLifetime = g_state.lifetime;
+            titleOffset = g_state.serverTimeOffsetSec;
         }
 
         // Credentials die with the request that used them, and never survive a
@@ -3018,14 +3085,25 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR lpCmdLine, int) {
             float rightUsed = W - chipMin.x + 10.0f;
             if (!isCompactWin && auth && !titleUsername.empty()) {
                 const std::string uTag = titleUsername.size() > 16 ? (titleUsername.substr(0, 15) + "...") : titleUsername;
+                ImVec4 chipLicCol(0.75f, 0.80f, 0.90f, 1.0f);
+                const std::string chipLic = FormatRemainingShort(titleExpires, titleLifetime, titleOffset, chipLicCol);
+                const std::string chipSep = "  \xC2\xB7  ";   // middot, same width both sides
+
                 const ImVec2 uTs = ImGui::CalcTextSize(uTag.c_str());
-                const float uW = uTs.x + 30.0f;
+                const ImVec2 sepTs = ImGui::CalcTextSize(chipSep.c_str());
+                const ImVec2 licTs = ImGui::CalcTextSize(chipLic.c_str());
+                const float uW = uTs.x + sepTs.x + licTs.x + 30.0f;
                 const ImVec2 uMax(chipMin.x - 10.0f, 36.0f);
                 const ImVec2 uMin(uMax.x - uW, 12.0f);
                 dl->AddRectFilled(uMin, uMax, IM_COL32(24, 17, 26, 255), 12.0f);
                 dl->AddRect(uMin, uMax, IM_COL32(244, 63, 94, 56), 12.0f);
                 dl->AddCircleFilled(ImVec2(uMin.x + 12.0f, 24.0f), 3.2f, IM_COL32(244, 63, 94, 255));
-                dl->AddText(ImVec2(uMin.x + 21.0f, uMin.y + (24.0f - uTs.y) * 0.5f - 0.5f), IM_COL32(240, 234, 240, 255), uTag.c_str());
+                const float textY = uMin.y + (24.0f - uTs.y) * 0.5f - 0.5f;
+                const float nameX = uMin.x + 21.0f;
+                dl->AddText(ImVec2(nameX, textY), IM_COL32(240, 234, 240, 255), uTag.c_str());
+                dl->AddText(ImVec2(nameX + uTs.x, textY), IM_COL32(124, 118, 138, 255), chipSep.c_str());
+                dl->AddText(ImVec2(nameX + uTs.x + sepTs.x, textY),
+                            ImGui::ColorConvertFloat4ToU32(chipLicCol), chipLic.c_str());
                 rightUsed = W - uMin.x + 12.0f;
             }
             ImGui::PopFont();
@@ -3872,12 +3950,12 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR lpCmdLine, int) {
                     ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 3.0f);
                 };
                 featureRow("Aimbot & Silent Aim", 0, 0);
-                featureRow("Player / Vehicle ESP, Skeleton & 2D Radar", 1, 0);
+                featureRow("Player / Vehicle ESP & 2D Radar", 1, 0);
                 featureRow("Healer Speed & Stream-Proof Overlay", 2, 0);
                 if (isVipPlan) {
-                    featureRow("Telekill (VIP Plan Unlocked)", 3, 1);
+                    featureRow("Fast Drop & Telekill (VIP Unlocked)", 3, 1);
                 } else {
-                    featureRow("Telekill (Requires VIP Plan)", 3, 2);
+                    featureRow("Fast Drop & Telekill (Requires VIP Plan)", 3, 2);
                 }
 
                 const float relY = ImGui::GetCursorPosY() + 4.0f;

@@ -1632,7 +1632,10 @@ void ApplyForceDrop(Camera& cam, EntityList& entities, Settings& s, int height)
 
     const ULONGLONG now = GetTickCount64();
 
-    if (!s.fastDropArmed) {
+    if (!FeatureAllowed(kFeatFastDrop))
+        s.fastDropArmed = false;
+
+    if (!s.fastDropArmed || !FeatureAllowed(kFeatFastDrop)) {
         DisarmFastDropHook(s);
         FastDropReleaseInputs("disarmed");
         g_fastDropActive = false;

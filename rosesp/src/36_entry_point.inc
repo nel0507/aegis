@@ -29,6 +29,10 @@ int main(int argc, char** argv)
         return 0xA3;
     }
 
+    // Account name + licence countdown for the menu footer. Display only; the
+    // feature gate reads the signed plan claim, never these two strings.
+    LoadIdentityFromLoader();
+
     // Obelisk license + auto-update. Returns true when a newer build was
     // spawned; this process must exit so the child owns the tty and offsets.
     if (rosesp::updater::boot(argc, argv, ROSESP_VERSION_STR)) {

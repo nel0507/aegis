@@ -13,6 +13,7 @@
 // in this order, inside the anonymous namespace that follows. Nothing here
 // is compiled separately, so the object code is the file this used to be.
 //
+//   00_plan_gate
 //   01_offsets
 //   02_memory_access
 //   03_frame_cost_meter
@@ -98,6 +99,7 @@
 #include "imgui.h"
 #include "imgui_impl_win32.h"
 #include "imgui_impl_dx11.h"
+#include "../loader/src/aegis_logo_data.h"
 #include "nl_ui.hpp"
 #include "updater.hpp"
 
@@ -136,6 +138,7 @@ namespace {
 
 // Order matters: a part uses what the parts above it define.
 
+#include "src/00_plan_gate.inc"
 #include "src/01_offsets.inc"
 #include "src/02_memory_access.inc"
 #include "src/03_frame_cost_meter.inc"

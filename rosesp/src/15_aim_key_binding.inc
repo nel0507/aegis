@@ -223,9 +223,84 @@ bool CreateTarget(Overlay& ov, int width, int height)
     return true;
 }
 
+void LoadOverlayLogoTexture(Overlay& ov)
+{
+    if (!ov.device || !ov.ctx || nl::g_state.logoSrv)
+        return;
+
+    const HRESULT coHr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    IWICImagingFactory* factory = nullptr;
+    if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+                                IID_PPV_ARGS(&factory))) || !factory) {
+        if (coHr == S_OK || coHr == S_FALSE)
+            CoUninitialize();
+        return;
+    }
+
+    IWICStream* stream = nullptr;
+    IWICBitmapDecoder* decoder = nullptr;
+    IWICBitmapFrameDecode* frame = nullptr;
+    IWICFormatConverter* converter = nullptr;
+    do {
+        if (FAILED(factory->CreateStream(&stream))) break;
+        if (FAILED(stream->InitializeFromMemory(
+                const_cast<BYTE*>(reinterpret_cast<const BYTE*>(aegis_assets::kAegisLogoPng)),
+                static_cast<DWORD>(aegis_assets::kAegisLogoPngSize)))) break;
+        if (FAILED(factory->CreateDecoderFromStream(stream, nullptr, WICDecodeMetadataCacheOnLoad, &decoder))) break;
+        if (FAILED(decoder->GetFrame(0, &frame))) break;
+        if (FAILED(factory->CreateFormatConverter(&converter))) break;
+        if (FAILED(converter->Initialize(frame, GUID_WICPixelFormat32bppRGBA,
+                                         WICBitmapDitherTypeNone, nullptr, 0.0,
+                                         WICBitmapPaletteTypeCustom))) break;
+
+        UINT w = 0, h = 0;
+        if (FAILED(converter->GetSize(&w, &h)) || w == 0 || h == 0) break;
+        std::vector<uint8_t> pixels(static_cast<size_t>(w) * h * 4);
+        if (FAILED(converter->CopyPixels(nullptr, w * 4, static_cast<UINT>(pixels.size()), pixels.data()))) break;
+
+        D3D11_TEXTURE2D_DESC desc{};
+        desc.Width = w;
+        desc.Height = h;
+        desc.MipLevels = 0;
+        desc.ArraySize = 1;
+        desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        desc.SampleDesc.Count = 1;
+        desc.Usage = D3D11_USAGE_DEFAULT;
+        desc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+        desc.MiscFlags = D3D11_RESOURCE_MISC_GENERATE_MIPS;
+
+        ID3D11Texture2D* tex = nullptr;
+        if (SUCCEEDED(ov.device->CreateTexture2D(&desc, nullptr, &tex)) && tex) {
+            ov.ctx->UpdateSubresource(tex, 0, nullptr, pixels.data(), w * 4, 0);
+            D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc{};
+            srvDesc.Format = desc.Format;
+            srvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+            srvDesc.Texture2D.MostDetailedMip = 0;
+            srvDesc.Texture2D.MipLevels = static_cast<UINT>(-1);
+            if (SUCCEEDED(ov.device->CreateShaderResourceView(tex, &srvDesc, &nl::g_state.logoSrv)) &&
+                nl::g_state.logoSrv) {
+                ov.ctx->GenerateMips(nl::g_state.logoSrv);
+            }
+            tex->Release();
+        }
+    } while (false);
+
+    if (converter) converter->Release();
+    if (frame) frame->Release();
+    if (decoder) decoder->Release();
+    if (stream) stream->Release();
+    factory->Release();
+    if (coHr == S_OK || coHr == S_FALSE)
+        CoUninitialize();
+}
+
 void DestroySurface(Overlay& ov)
 {
     ShutdownSkeletonState();
+    if (nl::g_state.logoSrv) {
+        nl::g_state.logoSrv->Release();
+        nl::g_state.logoSrv = nullptr;
+    }
     if (ov.imgui) {
         ImGui_ImplDX11_Shutdown();
         ImGui_ImplWin32_Shutdown();
@@ -322,6 +397,8 @@ bool CreateOverlay(Overlay& ov, HINSTANCE instance)
 
     if (!CreateDevice(ov))
         return false;
+
+    LoadOverlayLogoTexture(ov);
 
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
