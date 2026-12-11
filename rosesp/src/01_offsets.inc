@@ -125,8 +125,17 @@ constexpr uint32_t kCharVertVelOff          = 0x118u; // float verticalVelocity 
 constexpr uint32_t kCharWalkDirXOff         = 0x13Cu; // float walkDirection.x (scaled *60)
 constexpr uint32_t kCharWalkDirYOff         = 0x140u; // float walkDirection.y (scaled *60)
 constexpr uint32_t kCharWalkDirZOff         = 0x144u; // float walkDirection.z (scaled *60)
+constexpr uint32_t kCharSyncDirtyOff        = 0x248u; // uint8_t Character::syncTransform dirty flag
 uint64_t kRvaPyObjectCall         = 0x11F84B0ULL;
 uint64_t kRvaPyCFunctionType      = 0x2E667A0ULL;
+
+// Solis-verified CPython 2.7 interpreter & Globals.player -> MoveUnit.character chain
+constexpr uint64_t kPyInterpHeadRva     = 0x3ACCB28ULL;
+constexpr uint64_t kPyInterpModulesOff  = 0x10;
+constexpr uint64_t kPyModuleDictOff     = 0x10;
+constexpr uint64_t kPyListTypeRva       = 0x2E58280ULL;
+constexpr uint64_t kPyDictTypeRva       = 0x2E650F0ULL;
+constexpr uint64_t kMetaCObjectDict     = 0x68;
 
 struct BuildProfile {
     const char* name;

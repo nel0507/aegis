@@ -23,6 +23,8 @@ float g_aimErr  = -1.0f;  // crosshair distance of that target, in pixels
 int   g_aimHeld = -1;     // -1 disabled, 0 key up, 1 key down
 int   g_aimSent = 0;      // mouse moves sent this frame
 int   g_aimFails = 0;     // SendInput calls that were rejected
+uint32_t g_aimPreviewId = 0;
+bool     g_aimPreviewValid = false;
 
 // Visual height used by both the ESP box and fallback aim point when an enemy
 // is beyond skeletal streaming distance.
@@ -439,6 +441,8 @@ void UpdateAimbot(const Camera& cam, const EntityList& entities, Settings& setti
     g_aimHit = 0;
     g_aimErr = -1.0f;
     g_aimHeld = -1;
+    g_aimPreviewId = 0;
+    g_aimPreviewValid = false;
 
     const double nowSec = NowSeconds();
 
@@ -476,6 +480,13 @@ void UpdateAimbot(const Camera& cam, const EntityList& entities, Settings& setti
 
     g_aimHeld = active ? 1 : 0;
     if (!active) {
+        if (aegis_guard::IsVipPlan() && settings.telekillEnabled && settings.telekillUseAimbot) {
+            SelectedAimTarget preview{};
+            if (SelectBestAimTarget(cam, entities, settings, preview, nullptr) && preview.entity) {
+                g_aimPreviewId = preview.entity->id;
+                g_aimPreviewValid = true;
+            }
+        }
         ResetAimRuntimeState();
         return;
     }
@@ -570,6 +581,10 @@ void UpdateAimbot(const Camera& cam, const EntityList& entities, Settings& setti
 
     g_aimHit = 1;
     g_aimErr = target.coneAngleDeg;
+    if (target.entity) {
+        g_aimPreviewId = target.entity->id;
+        g_aimPreviewValid = true;
+    }
 
     // Reset residuals & filter whenever the locked target changes so zero stale
     // angular delta carries over from a previous enemy. When switching directly
@@ -1012,3 +1027,242 @@ float WrapPi(float a)
     while (a < -3.14159265f) a += 6.28318531f;
     return a;
 }
+
+// ---------------------------------------------------------------------------
+// Telekill math & runtime state (ported from Solis, gated by VIP plan)
+// ---------------------------------------------------------------------------
+constexpr int kTelekillModeBehind = 0;
+constexpr int kTelekillModeAbove  = 1;
+constexpr int kTelekillModeOrbit  = 2;
+constexpr int kMovePoseSwim       = 7;
+constexpr ULONGLONG kTelekillAimStallMs = 55;
+
+inline bool IsGroundMovePose(int pose) {
+    return pose == 0 || pose == 1 || pose == 2;
+}
+
+inline bool IsSwimPose(int pose) {
+    return pose == kMovePoseSwim;
+}
+
+inline bool IsSpeedMovePose(int pose) {
+    return IsGroundMovePose(pose) || IsSwimPose(pose);
+}
+
+inline bool ComputeTelekillPos(const float enemyPos[3], const float enemyVel[3],
+                               float enemyYaw, int mode, float behindDist,
+                               float yOffset, float orbitAngleRad,
+                               float leadSec, float outPos[3])
+{
+    if (!std::isfinite(enemyPos[0]) || !std::isfinite(enemyPos[1]) ||
+        !std::isfinite(enemyPos[2]))
+        return false;
+
+    float bx = enemyPos[0];
+    float by = enemyPos[1];
+    float bz = enemyPos[2];
+
+    const float dt = (std::max)(0.0f, (std::min)(0.12f, leadSec));
+    if (enemyVel && dt > 0.0f && std::isfinite(enemyVel[0]) &&
+        std::isfinite(enemyVel[2])) {
+        float vx = enemyVel[0];
+        float vz = enemyVel[2];
+        const float hSpd = std::sqrt(vx * vx + vz * vz);
+        constexpr float kMaxLeadSpeed = 150.0f;
+        if (hSpd > kMaxLeadSpeed) {
+            const float scale = kMaxLeadSpeed / hSpd;
+            vx *= scale;
+            vz *= scale;
+        }
+        bx += vx * dt;
+        bz += vz * dt;
+    }
+
+    const float dist = (std::max)(10.0f, (std::min)(60.0f, behindDist));
+    const float yOff = (std::max)(-5.0f, (std::min)(35.0f, yOffset));
+    const float yaw  = std::isfinite(enemyYaw) ? enemyYaw : 0.0f;
+
+    if (mode == kTelekillModeAbove) {
+        const float fx = std::sin(yaw);
+        const float fz = std::cos(yaw);
+        outPos[0] = bx - fx * 6.0f;
+        outPos[1] = by + (std::max)(22.0f, (std::min)(48.0f, 22.0f + (std::max)(0.0f, yOff)));
+        outPos[2] = bz - fz * 6.0f;
+    } else if (mode == kTelekillModeOrbit) {
+        const float ang = std::isfinite(orbitAngleRad) ? orbitAngleRad : 0.0f;
+        outPos[0] = bx + std::cos(ang) * dist;
+        outPos[1] = by + yOff;
+        outPos[2] = bz + std::sin(ang) * dist;
+    } else {
+        const float fx = std::sin(yaw);
+        const float fz = std::cos(yaw);
+        outPos[0] = bx - fx * dist;
+        outPos[1] = by + yOff;
+        outPos[2] = bz - fz * dist;
+    }
+
+    return std::isfinite(outPos[0]) && std::isfinite(outPos[1]) &&
+           std::isfinite(outPos[2]);
+}
+
+inline bool Compute360AimAngles(const float eye[3], const float camBasis[9],
+                                const float targetPos[3], float& outYawErrRad,
+                                float& outPitchErrRad, float& outDotFwd)
+{
+    outYawErrRad = 0.0f;
+    outPitchErrRad = 0.0f;
+    outDotFwd = 0.0f;
+    const float dx = targetPos[0] - eye[0];
+    const float dy = targetPos[1] - eye[1];
+    const float dz = targetPos[2] - eye[2];
+    const float len = std::sqrt(dx * dx + dy * dy + dz * dz);
+    if (!std::isfinite(len) || len < 1.0e-3f)
+        return false;
+    const float nx = dx / len, ny = dy / len, nz = dz / len;
+    const float dotR = nx * camBasis[0] + ny * camBasis[1] + nz * camBasis[2];
+    const float dotU = nx * camBasis[3] + ny * camBasis[4] + nz * camBasis[5];
+    const float dotF = nx * camBasis[6] + ny * camBasis[7] + nz * camBasis[8];
+    outDotFwd = dotF;
+    outYawErrRad = std::atan2(dotR, dotF);
+    outPitchErrRad = std::atan2(dotU, std::sqrt(dotF * dotF + dotR * dotR));
+    return std::isfinite(outYawErrRad) && std::isfinite(outPitchErrRad);
+}
+
+inline void ComputeTelekillAimStep(float yawErrRad, float pitchErrRad,
+                                   float dotFwd, bool onScreen, float errX,
+                                   float errY, float aimGain, int& outMoveX,
+                                   int& outMoveY)
+{
+    outMoveX = 0;
+    outMoveY = 0;
+    if (dotFwd > 0.35f && onScreen && std::isfinite(errX) && std::isfinite(errY)) {
+        const float gain = (std::max)(0.35f, (std::min)(0.90f, aimGain * 0.42f));
+        if (std::fabs(errX) > 2.0f) {
+            outMoveX = static_cast<int>(std::lround(
+                (std::max)(-180.0f, (std::min)(180.0f, errX * gain))));
+        }
+        if (std::fabs(errY) > 2.0f) {
+            outMoveY = static_cast<int>(std::lround(
+                (std::max)(-140.0f, (std::min)(140.0f, errY * gain))));
+        }
+        return;
+    }
+
+    if (std::isfinite(yawErrRad)) {
+        outMoveX = static_cast<int>(std::lround(
+            (std::max)(-220.0f, (std::min)(220.0f, yawErrRad * 220.0f))));
+    }
+    if (std::isfinite(pitchErrRad)) {
+        outMoveY = static_cast<int>(std::lround(
+            (std::max)(-110.0f, (std::min)(110.0f, -pitchErrRad * 140.0f))));
+    }
+}
+
+struct TelekillAimSampleGate {
+    float sig[12]{};
+    int sigLen = 0;
+    bool have = false;
+    bool lastWasStall = false;
+    ULONGLONG lastAcceptMs = 0;
+    ULONGLONG accepts = 0;
+    ULONGLONG stalls = 0;
+
+    void Reset() {
+        sigLen = 0;
+        have = false;
+        lastWasStall = false;
+    }
+
+    bool Accept(const float* view, int count, ULONGLONG nowMs,
+                ULONGLONG stallMs, bool wantStep) {
+        lastWasStall = false;
+        if (!wantStep || !view || count <= 0)
+            return false;
+
+        const int n = (std::min)(count, 12);
+        bool changed = !have || n != sigLen;
+        for (int i = 0; !changed && i < n; ++i)
+            changed = std::memcmp(&view[i], &sig[i], sizeof(float)) != 0;
+
+        const bool stalled =
+            have && nowMs >= lastAcceptMs && nowMs - lastAcceptMs >= stallMs;
+        if (!changed && !stalled)
+            return false;
+
+        for (int i = 0; i < n; ++i)
+            sig[i] = view[i];
+        sigLen = n;
+        have = true;
+        lastAcceptMs = nowMs;
+        lastWasStall = stalled && !changed;
+        if (lastWasStall)
+            ++stalls;
+        else
+            ++accepts;
+        return true;
+    }
+};
+
+struct TelekillController {
+    bool active = false;
+    bool wasActive = false;
+    bool aimDriven = false;
+    bool hasTeleported = false;
+    bool killLatched = false;
+    bool firing = false;
+    bool hasSavedOrigin = false;
+    float savedOrigin[3]{};
+    uint32_t lockedId = 0;
+    std::string targetName;
+    float targetDistM = 0.0f;
+    float orbitAngle = 0.0f;
+    ULONGLONG lastTpMs = 0;
+    ULONGLONG lastTickMs = 0;
+    ULONGLONG noFallGraceUntilMs = 0;
+    ULONGLONG lastRecenterMs = 0;
+    int consecutiveStalls = 0;
+    TelekillAimSampleGate aimGate;
+
+    void ReleaseFire() {
+        if (!firing)
+            return;
+        INPUT in{};
+        in.type = INPUT_MOUSE;
+        in.mi.dwFlags = MOUSEEVENTF_LEFTUP;
+        SendInput(1, &in, sizeof(INPUT));
+        firing = false;
+    }
+
+    void HoldFire() {
+        if (firing)
+            return;
+        INPUT in{};
+        in.type = INPUT_MOUSE;
+        in.mi.dwFlags = MOUSEEVENTF_LEFTDOWN;
+        if (SendInput(1, &in, sizeof(INPUT)) == 1)
+            firing = true;
+    }
+};
+
+TelekillController g_telekill;
+bool g_telekillBound = false;
+HWND g_gameHwnd = nullptr;
+
+inline bool IsBindKeyDown(int vk) {
+    return vk > 0 && vk < 256 && ((GetAsyncKeyState(vk) & 0x8000) != 0);
+}
+
+inline void RecenterGameCursor() {
+    if (!g_gameHwnd || !IsWindow(g_gameHwnd))
+        return;
+    RECT rc{};
+    if (!GetClientRect(g_gameHwnd, &rc))
+        return;
+    POINT c{ (rc.left + rc.right) / 2, (rc.top + rc.bottom) / 2 };
+    if (!ClientToScreen(g_gameHwnd, &c))
+        return;
+    SetCursorPos(c.x, c.y);
+}
+
+void ResetTelekill(bool allowReturn = false, ULONGLONG nowMs = 0);
+void ResetTelekillMatchBinding();

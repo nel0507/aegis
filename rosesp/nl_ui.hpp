@@ -253,7 +253,8 @@ inline void DrawAegisEmblem(ImDrawList* draw, const ImVec2& center, float size, 
 }
 
 inline void DrawWindowShell(ImDrawList* draw, const ImVec2& pos, const ImVec2& size,
-                            const char* brandText, const char* statusLabel, const char* statusValue)
+                            const char* brandText, const char* statusLabel, const char* statusValue,
+                            bool isVipPlan = false)
 {
     const float rounding = ImGui::GetStyle().WindowRounding;
     const float sidebarW = 194.0f;
@@ -344,12 +345,20 @@ inline void DrawWindowShell(ImDrawList* draw, const ImVec2& pos, const ImVec2& s
         draw->AddText(tf, tSize, brandPos, g_state.text.to_u32(), brandText);
     }
 
-    // Crisp micro edition pill under brand lockup
+    // Crisp micro edition pill under brand lockup (reflects active subscription plan)
+    const char* planPill = isVipPlan ? "VIP EDITION" : "STANDARD SUITE";
+    const ImVec2 pillSz = ImGui::CalcTextSize(planPill);
     const ImVec2 tagMin = pos + ImVec2(55.0f, 39.0f);
-    const ImVec2 tagMax = tagMin + ImVec2(114.0f, 16.0f);
-    draw->AddRectFilled(tagMin, tagMax, g_state.frame_active.to_u32(0.70f), 8.0f);
-    draw->AddRect(tagMin, tagMax, g_state.border_accent.to_u32(0.45f), 8.0f);
-    draw->AddText(tagMin + ImVec2(7.0f, 1.0f), g_state.accent_bright.to_u32(0.92f), "CRIMSON SUITE");
+    const ImVec2 tagMax = tagMin + ImVec2(pillSz.x + 14.0f, 16.0f);
+    if (isVipPlan) {
+        draw->AddRectFilled(tagMin, tagMax, IM_COL32(62, 42, 12, 220), 8.0f);
+        draw->AddRect(tagMin, tagMax, IM_COL32(245, 158, 11, 145), 8.0f);
+        draw->AddText(tagMin + ImVec2(7.0f, 1.0f), IM_COL32(252, 211, 77, 255), planPill);
+    } else {
+        draw->AddRectFilled(tagMin, tagMax, g_state.frame_active.to_u32(0.70f), 8.0f);
+        draw->AddRect(tagMin, tagMax, g_state.border_accent.to_u32(0.45f), 8.0f);
+        draw->AddText(tagMin + ImVec2(7.0f, 1.0f), g_state.accent_bright.to_u32(0.92f), planPill);
+    }
 
     // Sidebar bottom elevated live telemetry card
     const ImVec2 footMin = pos + ImVec2(12.0f, size.y - 58.0f);

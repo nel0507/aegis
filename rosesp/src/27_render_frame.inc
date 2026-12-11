@@ -912,8 +912,10 @@ void RenderFrame(Overlay& ov, Settings& settings, const Camera& cam,
                 std::strncat(tags, " ", sizeof(tags) - std::strlen(tags) - 1);
             std::strncat(tags, tag, sizeof(tags) - std::strlen(tags) - 1);
         };
+        if (aegis_guard::IsVipPlan())  appendTag("VIP");
         if (settings.aimbot)           appendTag("AIM");
         if (settings.silentAim)        appendTag("SILENT");
+        if (aegis_guard::IsVipPlan() && settings.telekillEnabled) appendTag("TK");
         if (settings.enabled)          appendTag("ESP");
         if (settings.fastDropArmed)    appendTag("DROP");
         if (settings.fastSpeedEnabled) appendTag("HEALER");
@@ -971,13 +973,15 @@ void RenderFrame(Overlay& ov, Settings& settings, const Camera& cam,
             std::snprintf(fpsBuf, sizeof(fpsBuf), "%s | %.0f fps",
                           g_attachStatus,
                           static_cast<double>(ImGui::GetIO().Framerate));
-            nl::DrawWindowShell(wdl, pos, size, "AEGIS ESP", "", fpsBuf);
+            nl::DrawWindowShell(wdl, pos, size, "AEGIS ESP", "", fpsBuf,
+                                aegis_guard::IsVipPlan());
 
             // Sidebar navigation (grouped cleanly by category with live emerald activity dots)
             ImGui::SetCursorPos(ImVec2(12.0f, 68.0f));
             ImGui::BeginChild("##nl_sidebar", ImVec2(170.0f, size.y - 134.0f));
             {
-                const bool combatTab = (nl::g_state.tab == 0 || nl::g_state.tab == 1);
+                const bool isVipPlan = aegis_guard::IsVipPlan();
+                const bool combatTab = (nl::g_state.tab == 0 || nl::g_state.tab == 1 || nl::g_state.tab == 10);
                 const bool visualTab = (nl::g_state.tab >= 2 && nl::g_state.tab <= 5);
                 const bool moveTab   = (nl::g_state.tab == 7 || nl::g_state.tab == 8);
                 const bool systemTab = (nl::g_state.tab == 6 || nl::g_state.tab == 9);
@@ -993,6 +997,13 @@ void RenderFrame(Overlay& ov, Settings& settings, const Camera& cam,
                             settings.silentAim)
                     && nl::g_state.tab != 1) {
                     nl::g_state.tab = 1;
+                    nl::g_state.anim = 0.0f;
+                    if (!combatTab) nl::g_state.subRailPrimed = false;
+                }
+                if (nl::Tab(NL_ICON_BOLT, isVipPlan ? "Telekill" : "Telekill [VIP]",
+                            nl::g_state.tab == 10, isVipPlan && settings.telekillEnabled)
+                    && nl::g_state.tab != 10) {
+                    nl::g_state.tab = 10;
                     nl::g_state.anim = 0.0f;
                     if (!combatTab) nl::g_state.subRailPrimed = false;
                 }
@@ -1079,7 +1090,9 @@ void RenderFrame(Overlay& ov, Settings& settings, const Camera& cam,
 
             ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(0.0f, 0.0f));
             ImGui::SetCursorPos(ImVec2(322.0f, 17.0f));
-            const float subBarW = (nl::g_state.tab >= 2 && nl::g_state.tab <= 5) ? 356.0f : 248.0f;
+            const float subBarW = (nl::g_state.tab >= 2 && nl::g_state.tab <= 5) ? 356.0f
+                                : (nl::g_state.tab == 0 || nl::g_state.tab == 1 || nl::g_state.tab == 10) ? 316.0f
+                                : 248.0f;
             ImGui::BeginChild("##nl_subtabs", ImVec2(subBarW, 28.0f), ImGuiChildFlags_None,
                               ImGuiWindowFlags_NoScrollbar);
             {
@@ -1089,17 +1102,23 @@ void RenderFrame(Overlay& ov, Settings& settings, const Camera& cam,
                 sdl->AddRect(ImGui::GetWindowPos(), ImGui::GetWindowPos() + ImGui::GetWindowSize(),
                              nl::g_state.border.to_u32(), 6.0f);
 
-                if (nl::g_state.tab == 0 || nl::g_state.tab == 1) {
-                    if (nl::Subtab("Aimbot", nl::g_state.tab == 0, 2, ImDrawFlags_RoundCornersLeft)
+                if (nl::g_state.tab == 0 || nl::g_state.tab == 1 || nl::g_state.tab == 10) {
+                    if (nl::Subtab("Aimbot", nl::g_state.tab == 0, 3, ImDrawFlags_RoundCornersLeft)
                         && nl::g_state.tab != 0) {
                         nl::g_state.tab = 0;
                         nl::g_state.anim = 0.0f;
                     }
                     ImGui::SameLine();
-                    if (nl::Subtab("Silent Aim", nl::g_state.tab == 1, 2,
-                                   ImDrawFlags_RoundCornersRight)
+                    if (nl::Subtab("Silent Aim", nl::g_state.tab == 1, 3, ImDrawFlags_None)
                         && nl::g_state.tab != 1) {
                         nl::g_state.tab = 1;
+                        nl::g_state.anim = 0.0f;
+                    }
+                    ImGui::SameLine();
+                    if (nl::Subtab(aegis_guard::IsVipPlan() ? "Telekill" : "Telekill (VIP)",
+                                   nl::g_state.tab == 10, 3, ImDrawFlags_RoundCornersRight)
+                        && nl::g_state.tab != 10) {
+                        nl::g_state.tab = 10;
                         nl::g_state.anim = 0.0f;
                     }
                 } else if (nl::g_state.tab >= 2 && nl::g_state.tab <= 5) {
@@ -1400,6 +1419,190 @@ void RenderFrame(Overlay& ov, Settings& settings, const Camera& cam,
                                         static_cast<double>(g_silentLockedConeDeg));
                         } else {
                             ImGui::TextDisabled("None in FOV");
+                        }
+
+                        ImGui::EndDisabled();
+                    }
+                    nl::EndGroupBox();
+                    break;
+                }
+
+                // ===========================================================
+                // Tab 10: COMBAT -> Telekill (VIP Plan Only)
+                // ===========================================================
+                case 10: {
+                    const bool isVip = aegis_guard::IsVipPlan();
+                    if (!isVip) {
+                        settings.telekillEnabled = false;
+                        nl::GroupBox(NL_ICON_SHIELD_ALT " VIP Feature Locked", ImVec2(colW * 2.0f + ImGui::GetStyle().ItemSpacing.x, colH));
+                        {
+                            ImGui::Spacing();
+                            ImGui::TextColored(ImVec4(0.99f, 0.84f, 0.34f, 1.0f),
+                                               "TELEKILL REQUIRES THE VIP PLAN");
+                            ImGui::Spacing();
+                            nl::Separator();
+                            ImGui::Spacing();
+                            ImGui::TextWrapped(
+                                "Your active license is on the Standard Plan, which includes:");
+                            ImGui::Spacing();
+                            ImGui::BulletText("Aimbot & Silent Aim");
+                            ImGui::BulletText("Player / Vehicle ESP & 2D Radar");
+                            ImGui::BulletText("Healer Speed & Fast Drop");
+                            ImGui::BulletText("Stream Proof Overlay");
+                            ImGui::Spacing();
+                            ImGui::TextDisabled(
+                                "Upgrade your account license to VIP to unlock Telekill.");
+                        }
+                        nl::EndGroupBox();
+                        break;
+                    }
+
+                    const ImVec4 okCol(0.20f, 0.88f, 0.60f, 1.0f);
+                    const ImVec4 warnCol(1.00f, 0.72f, 0.24f, 1.0f);
+                    const ImVec4 readyCol(0.42f, 0.78f, 1.00f, 1.0f);
+                    const ImVec4 dimCol = nl::g_state.text_disabled.to_vec4();
+
+                    nl::GroupBox(NL_ICON_BOLT " Telekill (VIP)", ImVec2(colW, colH));
+                    {
+                        if (nl::Checkbox("Enable Telekill", &settings.telekillEnabled)) {
+                            if (!settings.telekillEnabled)
+                                ResetTelekill(false, menuNowMs);
+                            SaveConfig(settings);
+                        }
+                        if (nl::Checkbox("Use Aimbot to Teleport", &settings.telekillUseAimbot)) {
+                            if (settings.telekillUseAimbot)
+                                settings.telekillEnabled = true;
+                            SaveConfig(settings);
+                        }
+
+                        {
+                            const bool tkBindArmed = (g_bindArmed && g_bindTarget == 12);
+                            const int tkKbAction = nl::KeyBindRow("Hold key",
+                                                                  KeyName(settings.telekillKey),
+                                                                  tkBindArmed, true);
+                            if (tkKbAction == 1) {
+                                if (tkBindArmed) g_bindArmed = false;
+                                else             ArmKeyBind(12);
+                            } else if (tkKbAction == 2) {
+                                if (tkBindArmed) g_bindArmed = false;
+                                settings.telekillKey = 0;
+                                SaveConfig(settings);
+                            }
+                            if (tkBindArmed)
+                                ImGui::TextDisabled("esc cancels");
+                        }
+
+                        nl::Separator();
+                        ImGui::BeginDisabled(!settings.telekillEnabled);
+                        if (nl::Checkbox("Auto aim & shoot", &settings.telekillAutoShoot))
+                            SaveConfig(settings);
+                        if (nl::Checkbox("Return on release", &settings.telekillReturn))
+                            SaveConfig(settings);
+                        if (nl::Checkbox("Auto-chain next target", &settings.telekillAutoChain))
+                            SaveConfig(settings);
+                        if (nl::Checkbox("Velocity prediction", &settings.telekillPredict))
+                            SaveConfig(settings);
+                        ImGui::EndDisabled();
+
+                        nl::Separator();
+                        const char* tkState = "Off";
+                        ImVec4 tkCol = dimCol;
+                        if (!g_writeOk) {
+                            tkState = "Read-only";
+                            tkCol = warnCol;
+                        } else if (settings.telekillEnabled) {
+                            if (g_telekill.active) {
+                                tkState = g_telekill.aimDriven ? "Active (Aimbot)" : "Active";
+                                tkCol = okCol;
+                            } else if (g_telekillBound) {
+                                tkState = settings.telekillUseAimbot ? "Ready (Aimbot)" : "Ready";
+                                tkCol = readyCol;
+                            } else {
+                                tkState = "Waiting";
+                            }
+                        }
+                        if (g_telekill.active && !g_telekill.targetName.empty()) {
+                            ImGui::TextColored(tkCol, "Target: %s (%.0fm)",
+                                               g_telekill.targetName.c_str(),
+                                               static_cast<double>(g_telekill.targetDistM));
+                        } else {
+                            ImGui::TextColored(tkCol, "Status: %s", tkState);
+                        }
+                        if (settings.telekillUseAimbot && !settings.aimbot) {
+                            ImGui::PushStyleColor(ImGuiCol_Text, warnCol);
+                            ImGui::TextWrapped("Enable Aimbot in Combat -> Aimbot to teleport to its active target.");
+                            ImGui::PopStyleColor();
+                        } else {
+                            ImGui::PushStyleColor(ImGuiCol_Text, dimCol);
+                            ImGui::TextWrapped(
+                                settings.telekillUseAimbot
+                                    ? "Teleports strictly to the highlighted aimbot target (via Aim key or Hold key)."
+                                    : "Hold key to teleport to the prioritized enemy with frame-gated 360 snap and post-TP fall guard.");
+                            ImGui::PopStyleColor();
+                        }
+                    }
+                    nl::EndGroupBox();
+
+                    ImGui::SameLine();
+
+                    nl::GroupBox(NL_ICON_SLIDERS_H " Telekill Tuning", ImVec2(colW, colH));
+                    {
+                        ImGui::BeginDisabled(!settings.telekillEnabled);
+
+                        const char* tkModes[] = { "Behind", "Above", "Orbit" };
+                        int modeIdx = (std::max)(0, (std::min)(2, settings.telekillMode));
+                        if (nl::Combo("Position##tk", &modeIdx, tkModes, 3)) {
+                            settings.telekillMode = modeIdx;
+                            SaveConfig(settings);
+                        }
+
+                        const char* tkPrios[] = { "Closest", "Crosshair", "Lowest HP" };
+                        int prioIdx = (std::max)(0, (std::min)(2, settings.telekillPriority));
+                        if (nl::Combo("Priority##tk", &prioIdx, tkPrios, 3)) {
+                            settings.telekillPriority = prioIdx;
+                            SaveConfig(settings);
+                        }
+
+                        if (nl::SliderFloat("Offset dist##tk", &settings.telekillBehindDist,
+                                            12.0f, 45.0f, "%.0f u"))
+                            SaveConfig(settings);
+                        if (nl::SliderFloat("Height##tk", &settings.telekillHeight,
+                                            0.0f, 24.0f, "%.0f u"))
+                            SaveConfig(settings);
+                        if (nl::SliderFloat("Max range##tk", &settings.telekillMaxRange,
+                                            0.0f, 6000.0f,
+                                            settings.telekillMaxRange < 1.0f ? "Unlimited" : "%.0f u"))
+                            SaveConfig(settings);
+
+                        nl::Separator();
+                        nl::SectionHeader("Presets");
+                        const float innerW = ImGui::GetContentRegionAvail().x;
+                        const float btn2W = (innerW - 8.0f) * 0.5f;
+                        if (nl::Button("Close Back##tkp", ImVec2(btn2W, 25.0f))) {
+                            settings.telekillMode = kTelekillModeBehind;
+                            settings.telekillBehindDist = 16.0f;
+                            settings.telekillHeight = 2.0f;
+                            SaveConfig(settings);
+                        }
+                        ImGui::SameLine(0.0f, 8.0f);
+                        if (nl::Button("Balanced##tkp", ImVec2(btn2W, 25.0f))) {
+                            settings.telekillMode = kTelekillModeBehind;
+                            settings.telekillBehindDist = 22.0f;
+                            settings.telekillHeight = 4.0f;
+                            SaveConfig(settings);
+                        }
+                        if (nl::Button("Orbit Strafe##tkp", ImVec2(btn2W, 25.0f))) {
+                            settings.telekillMode = kTelekillModeOrbit;
+                            settings.telekillBehindDist = 24.0f;
+                            settings.telekillHeight = 4.0f;
+                            SaveConfig(settings);
+                        }
+                        ImGui::SameLine(0.0f, 8.0f);
+                        if (nl::Button("Sky Drop##tkp", ImVec2(btn2W, 25.0f))) {
+                            settings.telekillMode = kTelekillModeAbove;
+                            settings.telekillBehindDist = 18.0f;
+                            settings.telekillHeight = 6.0f;
+                            SaveConfig(settings);
                         }
 
                         ImGui::EndDisabled();
@@ -1951,6 +2154,13 @@ void RenderFrame(Overlay& ov, Settings& settings, const Camera& cam,
 
                         nl::Separator();
                         nl::SectionHeader("Status");
+                        ImGui::Text("Plan:");
+                        ImGui::SameLine(86.0f);
+                        ImGui::TextColored(
+                            aegis_guard::IsVipPlan()
+                                ? ImVec4(0.99f, 0.84f, 0.34f, 1.0f)
+                                : ImVec4(0.96f, 0.45f, 0.54f, 1.0f),
+                            "%s", aegis_guard::ActivePlanName());
                         ImGui::Text("Version:    v%s", ROSESP_VERSION_STR);
                         ImGui::Text("Profile:    %s", ConfigPresetName(settings.activeConfigPreset));
                         ImGui::Text("Framerate:  %.0f fps",

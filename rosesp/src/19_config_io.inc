@@ -137,6 +137,18 @@ bool SaveConfigToPath(const Settings& s, const std::string& path)
     std::fprintf(f, "fast_speed_mult %.3f\n", static_cast<double>(s.fastSpeedMult));
     std::fprintf(f, "fast_speed_no_fall %d\n", s.fastSpeedNoFall ? 1 : 0);
     std::fprintf(f, "fast_speed_key %d\n", s.fastSpeedKey);
+    std::fprintf(f, "telekill %d\n", (aegis_guard::IsVipPlan() && s.telekillEnabled) ? 1 : 0);
+    std::fprintf(f, "telekill_key %d\n", s.telekillKey);
+    std::fprintf(f, "telekill_use_aimbot %d\n", s.telekillUseAimbot ? 1 : 0);
+    std::fprintf(f, "telekill_auto_shoot %d\n", s.telekillAutoShoot ? 1 : 0);
+    std::fprintf(f, "telekill_return %d\n", s.telekillReturn ? 1 : 0);
+    std::fprintf(f, "telekill_auto_chain %d\n", s.telekillAutoChain ? 1 : 0);
+    std::fprintf(f, "telekill_predict %d\n", s.telekillPredict ? 1 : 0);
+    std::fprintf(f, "telekill_mode %d\n", s.telekillMode);
+    std::fprintf(f, "telekill_priority %d\n", s.telekillPriority);
+    std::fprintf(f, "telekill_behind_dist %.2f\n", static_cast<double>(s.telekillBehindDist));
+    std::fprintf(f, "telekill_height %.2f\n", static_cast<double>(s.telekillHeight));
+    std::fprintf(f, "telekill_max_range %.1f\n", static_cast<double>(s.telekillMaxRange));
     std::fprintf(f, "screenshot_include_menu %d\n", s.screenshotIncludeMenu ? 1 : 0);
     std::fprintf(f, "show_watermark %d\n", s.showWatermark ? 1 : 0);
     std::fprintf(f, "stream_proof %d\n", s.streamProof ? 1 : 0);
@@ -186,6 +198,7 @@ void ApplyConfigPreset(Settings& s, int preset, bool preserveBindsAndFriends = t
     const int keepEspTogKey   = s.espToggleKey;
     const int keepDropKey     = s.fastDropKey;
     const int keepSpeedKey    = s.fastSpeedKey;
+    const int keepTelekillKey = s.telekillKey;
     const int keepFriendKey   = s.friendKey;
     const int keepShotKey     = s.screenshotKey;
     const int keepMenuKey     = s.menuKey;
@@ -487,6 +500,7 @@ void ApplyConfigPreset(Settings& s, int preset, bool preserveBindsAndFriends = t
         s.espToggleKey    = keepEspTogKey;
         s.fastDropKey     = keepDropKey;
         s.fastSpeedKey    = keepSpeedKey;
+        s.telekillKey     = keepTelekillKey;
         s.friendKey       = keepFriendKey;
         s.screenshotKey   = keepShotKey;
         s.menuKey         = keepMenuKey;
@@ -527,6 +541,55 @@ bool LoadConfigFromPath(Settings& s, const std::string& path, bool createDefault
             if (std::fscanf(f, "%d", &v) == 1) {
                 s.activeConfigPreset = (std::max)(0, (std::min)(4, v));
                 sawConfigPreset = true;
+            }
+            continue;
+        }
+        if (std::strncmp(key, "telekill", 8) == 0) {
+            if (std::strcmp(key, "telekill") == 0) {
+                int v = 0;
+                if (std::fscanf(f, "%d", &v) == 1)
+                    s.telekillEnabled = (v != 0) && aegis_guard::IsVipPlan();
+            } else if (std::strcmp(key, "telekill_key") == 0) {
+                int v = 0;
+                if (std::fscanf(f, "%d", &v) == 1 && v >= 0 && v < 256) s.telekillKey = v;
+            } else if (std::strcmp(key, "telekill_use_aimbot") == 0) {
+                int v = 0;
+                if (std::fscanf(f, "%d", &v) == 1) s.telekillUseAimbot = v != 0;
+            } else if (std::strcmp(key, "telekill_auto_shoot") == 0) {
+                int v = 0;
+                if (std::fscanf(f, "%d", &v) == 1) s.telekillAutoShoot = v != 0;
+            } else if (std::strcmp(key, "telekill_return") == 0) {
+                int v = 0;
+                if (std::fscanf(f, "%d", &v) == 1) s.telekillReturn = v != 0;
+            } else if (std::strcmp(key, "telekill_auto_chain") == 0) {
+                int v = 0;
+                if (std::fscanf(f, "%d", &v) == 1) s.telekillAutoChain = v != 0;
+            } else if (std::strcmp(key, "telekill_predict") == 0) {
+                int v = 0;
+                if (std::fscanf(f, "%d", &v) == 1) s.telekillPredict = v != 0;
+            } else if (std::strcmp(key, "telekill_mode") == 0) {
+                int v = 0;
+                if (std::fscanf(f, "%d", &v) == 1)
+                    s.telekillMode = (std::max)(0, (std::min)(2, v));
+            } else if (std::strcmp(key, "telekill_priority") == 0) {
+                int v = 0;
+                if (std::fscanf(f, "%d", &v) == 1)
+                    s.telekillPriority = (std::max)(0, (std::min)(2, v));
+            } else if (std::strcmp(key, "telekill_behind_dist") == 0) {
+                double v = 0;
+                if (std::fscanf(f, "%lf", &v) == 1)
+                    s.telekillBehindDist = (std::max)(10.0f, (std::min)(60.0f, static_cast<float>(v)));
+            } else if (std::strcmp(key, "telekill_height") == 0) {
+                double v = 0;
+                if (std::fscanf(f, "%lf", &v) == 1)
+                    s.telekillHeight = (std::max)(-5.0f, (std::min)(35.0f, static_cast<float>(v)));
+            } else if (std::strcmp(key, "telekill_max_range") == 0) {
+                double v = 0;
+                if (std::fscanf(f, "%lf", &v) == 1)
+                    s.telekillMaxRange = (std::max)(0.0f, (std::min)(10000.0f, static_cast<float>(v)));
+            } else {
+                char rest[256]{};
+                std::fgets(rest, sizeof(rest), f);
             }
             continue;
         }
@@ -1140,6 +1203,8 @@ bool LoadConfigFromPath(Settings& s, const std::string& path, bool createDefault
         s.aimbot = true;
     if (!sawSilentAim)
         s.silentAim = true;
+    if (!aegis_guard::IsVipPlan())
+        s.telekillEnabled = false;
     return true;
 }
 

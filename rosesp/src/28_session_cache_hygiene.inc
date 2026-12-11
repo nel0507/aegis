@@ -17,6 +17,8 @@ void ClearAllMatchCaches()
     g_modelNames.clear();
     g_airTrack.clear();
     g_characterCount = 0;
+    ResetTelekill(false, 0);
+    ResetTelekillMatchBinding();
 }
 
 // Periodic soak pruner (runs every 10 s): removes entries unseen for > 30 s

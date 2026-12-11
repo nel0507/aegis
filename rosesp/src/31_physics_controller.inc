@@ -1913,10 +1913,10 @@ void ApplyForceDrop(Camera& cam, EntityList& entities, Settings& s, int height)
     }
 }
 
-void UpdateFastSpeed(EntityList& entities, Settings& s)
+void UpdateFastSpeed(EntityList& entities, Settings& s, bool forceNoFall = false)
 {
-    if (!s.fastSpeedEnabled) {
-        if (g_fastSpeedPrevActive || g_fastSpeedActive)
+    if (!s.fastSpeedEnabled && !forceNoFall) {
+        if (g_fastSpeedPrevActive || g_fastSpeedActive || g_fastSpeedNoFallActive)
             DisarmFastSpeed(s);
         else if (!s.fastDropArmed && g_fastDropHook.installed)
             UninstallFastDropHook();
@@ -1928,9 +1928,11 @@ void UpdateFastSpeed(EntityList& entities, Settings& s)
     const bool hookOk = EnsureFastDropHookInstalled();
     if (!hookOk || !g_fastDropHook.remotePage) {
         g_fastSpeedActive = false;
-        std::snprintf(g_fastSpeedStatus, sizeof(g_fastSpeedStatus),
-                      "ON (%.2fx) - waiting (%s)",
-                      static_cast<double>(s.fastSpeedMult), g_fastDropHookStatus);
+        if (s.fastSpeedEnabled) {
+            std::snprintf(g_fastSpeedStatus, sizeof(g_fastSpeedStatus),
+                          "ON (%.2fx) - waiting (%s)",
+                          static_cast<double>(s.fastSpeedMult), g_fastDropHookStatus);
+        }
         return;
     }
 
@@ -1941,8 +1943,8 @@ void UpdateFastSpeed(EntityList& entities, Settings& s)
 
     const uint64_t page = g_fastDropHook.remotePage;
 
-    // When Fast Drop is off, Fast Speed keeps localPos updated so the shared
-    // Character distance filter stays locked onto the local player.
+    // When Fast Drop is off, Fast Speed / Telekill no-fall keeps localPos updated so
+    // the shared Character distance filter stays locked onto the local player.
     if (!s.fastDropArmed) {
         const uint32_t hasPos = (self && self->address) ? 1u : 0u;
         SilentWriteRaw(page + offsetof(FastDropSharedData, allowLocalPosCheck),
@@ -1953,13 +1955,16 @@ void UpdateFastSpeed(EntityList& entities, Settings& s)
         }
     }
 
-    const float mult = (std::max)(0.25f, (std::min)(5.00f, s.fastSpeedMult));
-    const bool wantActive = (self && self->address) && (std::fabs(mult - 1.0f) > 0.005f);
+    const float mult = s.fastSpeedEnabled
+        ? (std::max)(0.25f, (std::min)(5.00f, s.fastSpeedMult))
+        : 1.0f;
+    const bool wantActive = s.fastSpeedEnabled && (self && self->address) &&
+                            (std::fabs(mult - 1.0f) > 0.005f);
 
-    // Engage No-Fall protection while on foot (airPhase == 0) and Fast Drop is not
-    // actively boosting a freefall/canopy descent.
-    const bool wantNoFall = s.fastSpeedNoFall && (self && self->address) &&
-                            (self->airPhase == 0) && !g_fastDropActive;
+    // Engage No-Fall protection while on foot (airPhase == 0) for Healer Speed
+    // or while Telekill / post-TP grace requests no-fall protection.
+    const bool wantNoFall = (self && self->address) && !g_fastDropActive &&
+                            (forceNoFall || (s.fastSpeedEnabled && s.fastSpeedNoFall && self->airPhase == 0));
 
     // Two-step publish on Fast Speed's own block (+0xE8..+0xF7): never touches
     // Fast Drop's armed flag or dive boost parameters.
@@ -2223,6 +2228,632 @@ void RefreshLiveTransformsBeforeRender(EntityList& entities, const Camera& cam)
 }
 
 // ---------------------------------------------------------------------------
+// Telekill Character::syncTransform controller (reused from Solis, VIP only)
+// ---------------------------------------------------------------------------
+
+bool TkReadPyDictLookupLarge(uint64_t dictVa, const char* targetKey, uint64_t& outVal)
+{
+    outVal = 0;
+    if (!PlausiblePointer(dictVa))
+        return false;
+    uint64_t hdr[10]{};
+    if (!ReadMem(dictVa, hdr, sizeof(hdr)))
+        return false;
+    const bool typeOk = (hdr[1] == g_base + kPyDictTypeRva) ||
+                        (ReadPyTypeNameFromPtr(hdr[1]) == "dict");
+    if (!typeOk)
+        return false;
+    const uint32_t fill     = static_cast<uint32_t>(hdr[2] & 0xFFFFFFFFull);
+    const uint32_t used     = static_cast<uint32_t>(hdr[3] & 0xFFFFFFFFull);
+    const uint32_t mask     = static_cast<uint32_t>(hdr[4] & 0xFFFFFFFFull);
+    const uint64_t tblVa    = hdr[5];
+    const uint32_t entryCap = static_cast<uint32_t>(hdr[9] & 0xFFFFFFFFull);
+    if (used == 0 || mask > 65536 || fill > mask + 1 || !PlausiblePointer(tblVa))
+        return false;
+    const bool isCompact =
+        PlausiblePointer(hdr[7]) && entryCap >= fill && entryCap <= mask + 1;
+    const uint32_t cnt = (std::min)(isCompact ? fill : (mask + 1), 32768u);
+    if (cnt == 0)
+        return false;
+
+    std::vector<PyDictEntry> tbl(cnt);
+    uint8_t* dst = reinterpret_cast<uint8_t*>(tbl.data());
+    const size_t totalBytes = tbl.size() * sizeof(PyDictEntry);
+    size_t readBytes = 0;
+    for (size_t off = 0; off < totalBytes; ) {
+        const size_t pageLeft =
+            0x1000 - static_cast<size_t>((tblVa + off) & 0xFFFull);
+        const size_t chunk = (std::min)(pageLeft, totalBytes - off);
+        SIZE_T got = 0;
+        if (!ReadProcessMemory(g_proc, reinterpret_cast<LPCVOID>(tblVa + off),
+                               dst + off, chunk, &got) || got == 0)
+            break;
+        readBytes += got;
+        off += got;
+    }
+    const size_t n = readBytes / sizeof(PyDictEntry);
+    for (size_t i = 0; i < n; ++i) {
+        if (!tbl[i].key || !tbl[i].val)
+            continue;
+        if (ReadPyStringObject(tbl[i].key) == targetKey) {
+            outVal = tbl[i].val;
+            return true;
+        }
+    }
+    return false;
+}
+
+uint64_t TkFindPyObjectDict(uint64_t objVa)
+{
+    if (!PlausiblePointer(objVa))
+        return 0;
+    uint64_t fastDict = 0;
+    if (Read(objVa + kMetaCObjectDict, fastDict) && PlausiblePointer(fastDict)) {
+        uint64_t dh[2]{};
+        if (ReadMem(fastDict, dh, sizeof(dh)) &&
+            (dh[1] == g_base + kPyDictTypeRva || ReadPyTypeNameFromPtr(dh[1]) == "dict"))
+            return fastDict;
+    }
+    for (int i = 2; i < 32; ++i) {
+        uint64_t cand = 0;
+        if (!Read(objVa + static_cast<uint64_t>(i) * 8ULL, cand) || !PlausiblePointer(cand))
+            continue;
+        uint64_t dh[2]{};
+        if (ReadMem(cand, dh, sizeof(dh)) &&
+            (dh[1] == g_base + kPyDictTypeRva || ReadPyTypeNameFromPtr(dh[1]) == "dict"))
+            return cand;
+    }
+    return 0;
+}
+
+struct TelekillCharBinding {
+    uint64_t  globalsModVa = 0;
+    uint64_t  cachedGoVa   = 0;
+    uint64_t  moveDictVa   = 0;
+    uint64_t  cppCharVa    = 0;
+    int       currentPose  = -1;
+    bool      bound        = false;
+    bool      fromHookFallback = false;
+    ULONGLONG lastResolveMs = 0;
+
+    void ResetMatch() {
+        cachedGoVa = 0;
+        moveDictVa = 0;
+        cppCharVa = 0;
+        currentPose = -1;
+        bound = false;
+        fromHookFallback = false;
+        g_telekillBound = false;
+    }
+
+    bool ReadCharPos(float outPos[3]) const {
+        if (!cppCharVa || !g_proc)
+            return false;
+        return ReadMem(cppCharVa + kCharPosOff, outPos, sizeof(float) * 3) &&
+               std::isfinite(outPos[0]) && std::isfinite(outPos[1]) &&
+               std::isfinite(outPos[2]);
+    }
+
+    // Triggers native Character::syncTransform via cppChar +0x30 and dirty flag
+    // +0x248 = 1 while zeroing vertical velocity (+0x118). Strictly VIP-gated.
+    bool TeleportTo(float x, float y, float z) const {
+        if (!aegis_guard::IsVipPlan())
+            return false;
+        if (!cppCharVa || !g_proc || !g_writeOk ||
+            !std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z))
+            return false;
+        const float pos[3] = { x, y, z };
+        const float zeroVy = 0.0f;
+        const uint8_t dirty = 1;
+        const bool okPos = SilentWriteRaw(cppCharVa + kCharPosOff, pos, sizeof(pos));
+        SilentWriteRaw(cppCharVa + kCharVertVelOff, &zeroVy, sizeof(zeroVy));
+        const bool okDirty = SilentWriteRaw(cppCharVa + kCharSyncDirtyOff, &dirty, sizeof(dirty));
+        return okPos && okDirty;
+    }
+
+    void Refresh(ULONGLONG nowMs, const EntityList& entities, uint32_t localPlayerId) {
+        if (!g_proc || !g_base) {
+            ResetMatch();
+            return;
+        }
+
+        // Primary Solis chain: *(base + kPyInterpHeadRva) -> sys.modules["Globals"]
+        // -> player (GameObject) -> ____components__ -> MoveUnit -> character (+0x10)
+        if (!PlausiblePointer(globalsModVa)) {
+            uint64_t interp = 0, modsVa = 0;
+            if (Read(g_base + kPyInterpHeadRva, interp) && PlausiblePointer(interp) &&
+                Read(interp + kPyInterpModulesOff, modsVa) && PlausiblePointer(modsVa)) {
+                TkReadPyDictLookupLarge(modsVa, "Globals", globalsModVa);
+            }
+        }
+
+        bool pyOk = false;
+        if (PlausiblePointer(globalsModVa)) {
+            uint64_t gDict = 0, goVa = 0;
+            if (Read(globalsModVa + kPyModuleDictOff, gDict) && PlausiblePointer(gDict) &&
+                TkReadPyDictLookupLarge(gDict, "player", goVa) && PlausiblePointer(goVa) &&
+                ReadPyTypeName(goVa) == "GameObject") {
+                if (goVa == cachedGoVa && PlausiblePointer(cppCharVa) &&
+                    PlausiblePointer(moveDictVa)) {
+                    pyOk = true;
+                } else {
+                    const uint64_t goDict = TkFindPyObjectDict(goVa);
+                    uint64_t compsVa = 0;
+                    if (goDict && TkReadPyDictLookupLarge(goDict, "____components__", compsVa)) {
+                        uint64_t lh[4]{};
+                        const bool listOk =
+                            ReadMem(compsVa, lh, sizeof(lh)) &&
+                            (lh[1] == g_base + kPyListTypeRva ||
+                             ReadPyTypeNameFromPtr(lh[1]) == "list") &&
+                            lh[2] > 0 && lh[2] <= 256 && PlausiblePointer(lh[3]);
+                        if (listOk) {
+                            const size_t n = static_cast<size_t>(lh[2]);
+                            std::vector<uint64_t> comps(n);
+                            if (ReadMem(lh[3], comps.data(), n * sizeof(uint64_t))) {
+                                for (uint64_t c : comps) {
+                                    if (ReadPyTypeName(c) == "MoveUnit") {
+                                        const uint64_t md = TkFindPyObjectDict(c);
+                                        uint64_t chVa = 0, cc = 0;
+                                        if (md && TkReadPyDictLookupLarge(md, "character", chVa) &&
+                                            PlausiblePointer(chVa) &&
+                                            Read(chVa + kCharPyCppPtrOff, cc) &&
+                                            PlausiblePointer(cc)) {
+                                            cachedGoVa = goVa;
+                                            moveDictVa = md;
+                                            cppCharVa  = cc;
+                                            fromHookFallback = false;
+                                            pyOk = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if (pyOk && moveDictVa) {
+            uint64_t poseVa = 0;
+            int32_t poseVal = -1;
+            if (TkReadPyDictLookupLarge(moveDictVa, "_pose", poseVa) &&
+                ReadPyNumberInt32(poseVa, poseVal)) {
+                currentPose = static_cast<int>(poseVal);
+            }
+            bound = true;
+            g_telekillBound = true;
+            lastResolveMs = nowMs;
+            return;
+        }
+
+        // Secondary fallback (supports RoS Reloaded where kPyInterpHeadRva differs):
+        // reuse the live tracked C++ Character* from Aegis's physics hook.
+        if (g_fastDropHook.installed && g_fastDropHook.remotePage) {
+            uint64_t tracked = 0;
+            if (Read(g_fastDropHook.remotePage + offsetof(FastDropSharedData, trackedChar), tracked) &&
+                PlausiblePointer(tracked)) {
+                cppCharVa = tracked;
+                fromHookFallback = true;
+                const Entity* self = nullptr;
+                for (const auto& e : entities.items) {
+                    if (e.id == localPlayerId) { self = &e; break; }
+                }
+                if (self && !self->inPlane && !self->parachuting && !self->riding &&
+                    !self->dictInVehicle) {
+                    currentPose = 0;
+                } else {
+                    currentPose = -1;
+                }
+                bound = true;
+                g_telekillBound = true;
+                lastResolveMs = nowMs;
+                return;
+            }
+        }
+
+        ResetMatch();
+        lastResolveMs = nowMs;
+    }
+};
+
+TelekillCharBinding g_tkBind;
+
+void ResetTelekillMatchBinding()
+{
+    g_tkBind.ResetMatch();
+}
+
+void ResetTelekill(bool allowReturn, ULONGLONG nowMs)
+{
+    g_telekill.ReleaseFire();
+    const bool didTp = g_telekill.hasTeleported;
+    if (allowReturn && g_telekill.wasActive && didTp && g_telekill.hasSavedOrigin &&
+        g_tkBind.bound && aegis_guard::IsVipPlan()) {
+        g_tkBind.TeleportTo(g_telekill.savedOrigin[0], g_telekill.savedOrigin[1] + 3.0f,
+                            g_telekill.savedOrigin[2]);
+    }
+    if (didTp && nowMs != 0) {
+        g_telekill.noFallGraceUntilMs = nowMs + 1800;
+    }
+    g_telekill.active = false;
+    g_telekill.wasActive = false;
+    g_telekill.aimDriven = false;
+    g_telekill.hasTeleported = false;
+    g_telekill.killLatched = false;
+    g_telekill.hasSavedOrigin = false;
+    g_telekill.lockedId = 0;
+    g_telekill.targetName.clear();
+    g_telekill.targetDistM = 0.0f;
+    g_telekill.consecutiveStalls = 0;
+    g_telekill.aimGate.Reset();
+}
+
+bool IsTargetGameForeground()
+{
+    if (!g_proc)
+        return false;
+    HWND fg = GetForegroundWindow();
+    if (!fg)
+        return false;
+    DWORD fgPid = 0;
+    GetWindowThreadProcessId(fg, &fgPid);
+    return fgPid != 0 && fgPid == GetProcessId(g_proc);
+}
+
+void UpdateTelekill(const Camera& cam, const EntityList& entities,
+                    Settings& s, int width, int height, ULONGLONG nowMs)
+{
+    // Strict subscription-plan enforcement: Standard users can NEVER run Telekill.
+    if (!aegis_guard::IsVipPlan()) {
+        s.telekillEnabled = false;
+        if (g_telekill.wasActive || g_telekill.firing || g_telekill.active)
+            ResetTelekill(false, nowMs);
+        return;
+    }
+
+    if (s.telekillEnabled && g_writeOk) {
+        if (!g_tkBind.bound || nowMs - g_tkBind.lastResolveMs >= 500) {
+            g_tkBind.Refresh(nowMs, entities, s.localPlayerId);
+        } else if (g_tkBind.moveDictVa && !g_tkBind.fromHookFallback) {
+            uint64_t poseVa = 0;
+            int32_t poseVal = -1;
+            if (TkReadPyDictLookupLarge(g_tkBind.moveDictVa, "_pose", poseVa) &&
+                ReadPyNumberInt32(poseVa, poseVal)) {
+                g_tkBind.currentPose = static_cast<int>(poseVal);
+            }
+        }
+    } else if (g_menuOpen && nl::g_state.tab == 10 && nowMs - g_tkBind.lastResolveMs >= 250) {
+        g_tkBind.Refresh(nowMs, entities, s.localPlayerId);
+    }
+
+    const bool keyHeld = (s.telekillKey != 0) && IsBindKeyDown(s.telekillKey);
+    const uint32_t highlightedId =
+        (s.aimbot && g_aimPreviewValid && g_aimPreviewId != 0) ? g_aimPreviewId : 0;
+    const bool aimKeyActive = s.telekillUseAimbot && s.aimbot && (g_aimHeld == 1);
+    const uint32_t activeAimId =
+        (aimKeyActive && g_aimHit != 0 && g_aimPreviewId != 0) ? g_aimPreviewId : 0;
+
+    // When "Use Aimbot to Teleport" is enabled, Telekill strictly targets the
+    // highlighted/active aimbot player and never falls back to un-highlighted enemies.
+    const bool aimTriggered =
+        s.telekillUseAimbot &&
+        ((keyHeld && (highlightedId != 0 ||
+                      (g_telekill.aimDriven && g_telekill.lockedId != 0))) ||
+         (aimKeyActive &&
+          (activeAimId != 0 ||
+           (g_telekill.aimDriven && g_telekill.lockedId != 0 &&
+            (s.aimKey != 0 || (nowMs - g_telekill.lastTpMs <= 1500))))));
+    const bool standaloneTriggered = !s.telekillUseAimbot && keyHeld;
+    const bool poseOk = IsSpeedMovePose(g_tkBind.currentPose);
+    const bool canRun = s.enabled && s.telekillEnabled && g_writeOk &&
+                        cam.valid && !g_menuOpen && g_tkBind.bound && poseOk &&
+                        (standaloneTriggered || aimTriggered);
+
+    if (!canRun) {
+        if (g_telekill.wasActive || g_telekill.firing)
+            ResetTelekill(s.telekillReturn && s.enabled && !g_menuOpen, nowMs);
+        return;
+    }
+
+    if (g_telekill.killLatched && !s.telekillAutoChain && keyHeld) {
+        g_telekill.active = false;
+        g_telekill.ReleaseFire();
+        return;
+    }
+
+    float myPos[3]{};
+    if (!g_tkBind.ReadCharPos(myPos)) {
+        g_telekill.ReleaseFire();
+        return;
+    }
+
+    if (!g_telekill.wasActive) {
+        std::memcpy(g_telekill.savedOrigin, myPos, sizeof(myPos));
+        g_telekill.hasSavedOrigin = true;
+        g_telekill.wasActive = true;
+        g_telekill.killLatched = false;
+        g_telekill.orbitAngle = 0.0f;
+        g_telekill.lastTickMs = nowMs;
+        g_telekill.aimGate.Reset();
+    }
+
+    const float dtSec =
+        (g_telekill.lastTickMs > 0 && nowMs >= g_telekill.lastTickMs)
+            ? (std::min)(0.05f, static_cast<float>(nowMs - g_telekill.lastTickMs) * 0.001f)
+            : 0.016f;
+    g_telekill.lastTickMs = nowMs;
+
+    const bool useAimTarget = s.telekillUseAimbot;
+    g_telekill.aimDriven = useAimTarget;
+
+    auto isValidTkTarget = [&](const Entity& e, bool checkRange = true) -> bool {
+        if (e.id == s.localPlayerId || e.isLocalAvatar)
+            return false;
+        if (e.isVehicle || e.isProp || e.isDead || e.isObserver || e.inPlane)
+            return false;
+        if (e.riding || e.synthetic)
+            return false;
+        if (!IsCharacter(e, s.localPlayerId))
+            return false;
+        if (s.teamFilter && e.isTeammate)
+            return false;
+        if (s.friendSkipAim && e.friendly)
+            return false;
+        if (s.skipBots && e.isBot)
+            return false;
+        if (e.hasHpField && e.hp <= 0)
+            return false;
+        if (checkRange && s.telekillMaxRange > 1.0f) {
+            const float dx = e.pos[0] - myPos[0];
+            const float dy = e.pos[1] - myPos[1];
+            const float dz = e.pos[2] - myPos[2];
+            const float d = std::sqrt(dx * dx + dy * dy + dz * dz);
+            if (!std::isfinite(d) || d > s.telekillMaxRange)
+                return false;
+        }
+        return true;
+    };
+
+    const uint32_t prevLocked = g_telekill.lockedId;
+    const Entity* target = nullptr;
+    if (useAimTarget) {
+        if (activeAimId != 0) {
+            for (const auto& e : entities.items) {
+                if (e.id == activeAimId && isValidTkTarget(e, false)) {
+                    target = &e;
+                    g_telekill.lockedId = e.id;
+                    break;
+                }
+            }
+        }
+        if (!target && g_telekill.lockedId != 0) {
+            for (const auto& e : entities.items) {
+                if (e.id == g_telekill.lockedId && isValidTkTarget(e, false)) {
+                    target = &e;
+                    break;
+                }
+            }
+            if (!target && !s.telekillAutoChain && g_telekill.hasTeleported && keyHeld) {
+                g_telekill.lockedId = 0;
+                g_telekill.killLatched = true;
+                g_telekill.active = false;
+                g_telekill.targetName.clear();
+                g_telekill.targetDistM = 0.0f;
+                g_telekill.ReleaseFire();
+                if (s.telekillReturn && g_telekill.hasSavedOrigin && g_tkBind.bound) {
+                    g_tkBind.TeleportTo(g_telekill.savedOrigin[0],
+                                        g_telekill.savedOrigin[1] + 3.0f,
+                                        g_telekill.savedOrigin[2]);
+                    g_telekill.noFallGraceUntilMs = nowMs + 1800;
+                }
+                return;
+            }
+        }
+        if (!target && highlightedId != 0) {
+            for (const auto& e : entities.items) {
+                if (e.id == highlightedId && isValidTkTarget(e, false)) {
+                    target = &e;
+                    g_telekill.lockedId = e.id;
+                    break;
+                }
+            }
+        }
+        if (!target) {
+            g_telekill.lockedId = 0;
+        }
+    } else {
+        if (g_telekill.lockedId != 0) {
+            for (const auto& e : entities.items) {
+                if (e.id == g_telekill.lockedId && isValidTkTarget(e)) {
+                    target = &e;
+                    break;
+                }
+            }
+            if (!target && !s.telekillAutoChain && g_telekill.hasTeleported) {
+                g_telekill.lockedId = 0;
+                g_telekill.killLatched = true;
+                g_telekill.active = false;
+                g_telekill.targetName.clear();
+                g_telekill.targetDistM = 0.0f;
+                g_telekill.ReleaseFire();
+                if (s.telekillReturn && g_telekill.hasSavedOrigin && g_tkBind.bound) {
+                    g_tkBind.TeleportTo(g_telekill.savedOrigin[0],
+                                        g_telekill.savedOrigin[1] + 3.0f,
+                                        g_telekill.savedOrigin[2]);
+                    g_telekill.noFallGraceUntilMs = nowMs + 1800;
+                }
+                return;
+            }
+        }
+        if (!target) {
+            const float cx = static_cast<float>(width) * 0.5f;
+            const float cy = static_cast<float>(height) * 0.5f;
+            float bestScore = 1.0e30f;
+            for (const auto& e : entities.items) {
+                if (!isValidTkTarget(e))
+                    continue;
+                const float dx = e.pos[0] - myPos[0];
+                const float dy = e.pos[1] - myPos[1];
+                const float dz = e.pos[2] - myPos[2];
+                const float dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+                if (!std::isfinite(dist))
+                    continue;
+                float score = dist;
+                if (s.telekillPriority == 1) {
+                    float pt[3]{};
+                    AimPoint(e, s, pt);
+                    const ScreenPoint sp = WorldToScreen(cam, pt);
+                    if (!sp.behind) {
+                        const float sx = (sp.x * 0.5f + 0.5f) * static_cast<float>(width);
+                        const float sy = (0.5f - sp.y * 0.5f) * static_cast<float>(height);
+                        score = std::sqrt((sx - cx) * (sx - cx) + (sy - cy) * (sy - cy));
+                    } else {
+                        score = 10000.0f + dist;
+                    }
+                } else if (s.telekillPriority == 2) {
+                    const float effHp = (e.hasHpField && e.hp > 0) ? static_cast<float>(e.hp) : 100.0f;
+                    score = effHp * 100.0f + dist * 0.1f;
+                }
+                if (score < bestScore) {
+                    bestScore = score;
+                    target = &e;
+                }
+            }
+            g_telekill.lockedId = target ? target->id : 0;
+        }
+    }
+
+    if (!target) {
+        g_telekill.active = false;
+        g_telekill.targetName.clear();
+        g_telekill.targetDistM = 0.0f;
+        g_telekill.ReleaseFire();
+        return;
+    }
+
+    if (target->id != prevLocked) {
+        g_telekill.aimGate.Reset();
+        g_telekill.consecutiveStalls = 0;
+        g_telekill.orbitAngle = std::atan2(-std::cos(target->yaw), -std::sin(target->yaw));
+    } else if (s.telekillMode == kTelekillModeOrbit) {
+        g_telekill.orbitAngle += dtSec * 2.8f;
+        if (g_telekill.orbitAngle > 6.2831853f)
+            g_telekill.orbitAngle -= 6.2831853f;
+    }
+
+    g_telekill.active = true;
+    g_telekill.targetName =
+        target->name.empty() ? ("#" + std::to_string(target->id)) : target->name;
+    {
+        const float dx = target->pos[0] - myPos[0];
+        const float dy = target->pos[1] - myPos[1];
+        const float dz = target->pos[2] - myPos[2];
+        g_telekill.targetDistM = std::sqrt(dx * dx + dy * dy + dz * dz) * 0.1f;
+    }
+
+    float targetVel[3] = { target->vel[0], target->vel[1], target->vel[2] };
+    auto mit = g_motion.find(target->id);
+    if (mit != g_motion.end() && mit->second.primed) {
+        targetVel[0] = mit->second.vel[0];
+        targetVel[1] = mit->second.vel[1];
+        targetVel[2] = mit->second.vel[2];
+    }
+
+    const float leadSec = s.telekillPredict ? 0.055f : 0.0f;
+    float tpPos[3]{};
+    if (ComputeTelekillPos(target->pos, targetVel, target->yaw, s.telekillMode,
+                           s.telekillBehindDist, s.telekillHeight, g_telekill.orbitAngle,
+                           leadSec, tpPos)) {
+        const float dx = tpPos[0] - myPos[0];
+        const float dy = tpPos[1] - myPos[1];
+        const float dz = tpPos[2] - myPos[2];
+        const float gap = std::sqrt(dx * dx + dy * dy + dz * dz);
+        if (gap > 4.0f && nowMs - g_telekill.lastTpMs >= 14) {
+            if (g_tkBind.TeleportTo(tpPos[0], tpPos[1], tpPos[2])) {
+                g_telekill.lastTpMs = nowMs;
+                g_telekill.hasTeleported = true;
+                g_telekill.noFallGraceUntilMs = nowMs + 1800;
+            }
+        }
+    }
+
+    if (!s.telekillAutoShoot || !IsTargetGameForeground()) {
+        g_telekill.ReleaseFire();
+        return;
+    }
+
+    float aimPt[3]{};
+    AimPoint(*target, s, aimPt);
+
+    float yawErr = 0.0f, pitchErr = 0.0f, dotFwd = 0.0f;
+    if (!Compute360AimAngles(cam.eye, cam.basis, aimPt, yawErr, pitchErr, dotFwd)) {
+        g_telekill.ReleaseFire();
+        return;
+    }
+
+    const bool aimbotHandlingAim =
+        useAimTarget && (activeAimId != 0) && (activeAimId == target->id);
+
+    bool onScreen = false;
+    float ex = 0.0f, ey = 0.0f;
+    bool onTarget = false;
+    if (dotFwd > 0.35f) {
+        const ScreenPoint sp = WorldToScreen(cam, aimPt);
+        if (!sp.behind) {
+            onScreen = true;
+            const float sx = (sp.x * 0.5f + 0.5f) * static_cast<float>(width);
+            const float sy = (0.5f - sp.y * 0.5f) * static_cast<float>(height);
+            ex = sx - static_cast<float>(width) * 0.5f;
+            ey = sy - static_cast<float>(height) * 0.5f;
+            const float screenErr = std::sqrt(ex * ex + ey * ey);
+            const float dTarget = g_telekill.targetDistM * 10.0f;
+            const float maxFireDist =
+                (s.telekillMode == kTelekillModeAbove)
+                    ? (48.0f + s.telekillHeight + 45.0f)
+                    : (s.telekillBehindDist + s.telekillHeight + 45.0f);
+            onTarget = (dTarget <= maxFireDist) && (screenErr <= 70.0f);
+        }
+    }
+
+    if (!aimbotHandlingAim) {
+        int moveX = 0, moveY = 0;
+        ComputeTelekillAimStep(yawErr, pitchErr, dotFwd, onScreen, ex, ey, s.aimGain, moveX, moveY);
+        const bool wantMove = (moveX != 0 || moveY != 0);
+        float viewSig[12]{};
+        std::memcpy(viewSig, cam.eye, sizeof(cam.eye));
+        std::memcpy(viewSig + 3, cam.basis, sizeof(cam.basis));
+        if (g_telekill.aimGate.Accept(viewSig, 12, nowMs, kTelekillAimStallMs, wantMove)) {
+            if (g_telekill.aimGate.lastWasStall) {
+                ++g_telekill.consecutiveStalls;
+                if (g_telekill.consecutiveStalls >= 2 &&
+                    nowMs - g_telekill.lastRecenterMs >= 800) {
+                    RecenterGameCursor();
+                    g_telekill.lastRecenterMs = nowMs;
+                    g_telekill.consecutiveStalls = 0;
+                }
+            } else {
+                g_telekill.consecutiveStalls = 0;
+            }
+            if (wantMove) {
+                INPUT in{};
+                in.type = INPUT_MOUSE;
+                in.mi.dx = moveX;
+                in.mi.dy = moveY;
+                in.mi.dwFlags = MOUSEEVENTF_MOVE;
+                SendInput(1, &in, sizeof(INPUT));
+            }
+        }
+    }
+
+    if (onTarget) {
+        g_telekill.HoldFire();
+    } else {
+        g_telekill.ReleaseFire();
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Per-frame driver
 // ---------------------------------------------------------------------------
 
@@ -2230,6 +2861,7 @@ void ExecuteGameFrame(Overlay& ov, Settings& settings, Camera& live,
                       EntityList& entities, int width, int height)
 {
     g_allowWrites = (settings.aimbot && settings.aimMode == 1);
+    const ULONGLONG frameNowMs = GetTickCount64();
 
     // Refresh live vehicle/character SpaceNode world matrices & poses together
     // with the camera right before aim & render so entity/skeleton walk time
@@ -2246,13 +2878,23 @@ void ExecuteGameFrame(Overlay& ov, Settings& settings, Camera& live,
         }
     }
 
+    const bool standaloneTkHeld =
+        aegis_guard::IsVipPlan() && settings.enabled && settings.telekillEnabled &&
+        !settings.telekillUseAimbot && settings.telekillKey != 0 &&
+        IsBindKeyDown(settings.telekillKey);
+
     UpdateSilentAim(live, entities, settings);
-    UpdateAimbot(live, entities, settings, width, height);
+    if (!standaloneTkHeld)
+        UpdateAimbot(live, entities, settings, width, height);
+    UpdateTelekill(live, entities, settings, width, height, frameNowMs);
 
     // After the aim, so a held aim key always wins the view: force down only
     // ever writes pitch on frames where nothing else is steering.
+    const bool tkNoFall =
+        aegis_guard::IsVipPlan() &&
+        (g_telekill.active || (frameNowMs < g_telekill.noFallGraceUntilMs));
     ApplyForceDrop(live, entities, settings, height);
-    UpdateFastSpeed(entities, settings);
+    UpdateFastSpeed(entities, settings, tkNoFall);
 
     // Final microsecond camera snap right before projection/draw so mouse
     // movement during targeting never shears the rendered frame.

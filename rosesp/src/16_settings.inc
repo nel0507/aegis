@@ -50,6 +50,20 @@ struct Settings {
     float fastSpeedMult = 1.50f;      // horizontal speed multiplier (0.25x .. 5.00x)
     bool  fastSpeedNoFall = true;     // clamp downward fall speed while fast speed is active
     int   fastSpeedKey = VK_F10;      // F10 toggles Fast Speed in game
+
+    // Telekill (VIP Plan only — reused from Solis Character::syncTransform controller).
+    bool  telekillEnabled = false;
+    int   telekillKey = 'T';          // hold key to teleport to enemy
+    bool  telekillUseAimbot = false;  // teleport to active aimbot target
+    bool  telekillAutoShoot = true;   // auto-turn 360 + auto-fire while on target
+    bool  telekillReturn = false;     // return to saved origin on key release
+    bool  telekillAutoChain = true;   // automatically chain to next enemy on kill
+    bool  telekillPredict = true;     // lead moving target horizontal velocity
+    int   telekillMode = 0;           // 0 = Behind, 1 = Above, 2 = Orbit
+    int   telekillPriority = 0;       // 0 = Closest, 1 = Crosshair, 2 = Lowest HP
+    float telekillBehindDist = 22.0f; // offset distance in world units
+    float telekillHeight = 4.0f;      // vertical offset in world units
+    float telekillMaxRange = 3000.0f; // world units (0 = unlimited)
     // Landing watch. The damage itself is applied by the game's landing handler
     // and this client owns no field that suppresses it, so this arms
     // measurement, not immunity - see UpdateLandingWatch().

@@ -153,6 +153,7 @@ inline std::wstring ReadAndScrubEnvVar(const std::wstring& name) {
 
 struct GuardState {
     bool authorized = false;
+    std::atomic<bool> vipAuthorized{ false };
     aegis_sec::SignedLaunchTicket ticket{};
     std::string localHwid;
     std::atomic<bool> stopFlag{ false };
@@ -195,6 +196,16 @@ inline bool InitializeAndAuthorize() {
 
 #ifdef ROSESP_DEV_LOCAL_BYPASS
     st.authorized = true;
+    {
+        wchar_t devPlanBuf[32]{};
+        DWORD n = GetEnvironmentVariableW(L"AEGIS_DEV_PLAN", devPlanBuf, _countof(devPlanBuf));
+        bool devVip = true;
+        if (n > 0 && n < _countof(devPlanBuf)) {
+            const std::string p = detail::WideToUtf8(std::wstring(devPlanBuf, n));
+            devVip = aegis_sec::IsVipPlanString(p);
+        }
+        st.vipAuthorized.store(devVip, std::memory_order_release);
+    }
     return true;
 #else
     const std::wstring pipeName = detail::ReadAndScrubEnvVar(detail::Utf8ToWide(AEGIS_XOR("AEGIS_IPC_PIPE")));
@@ -292,6 +303,10 @@ inline bool InitializeAndAuthorize() {
         return false;
     }
 
+    // 5. Cryptographically enforce subscription plan (fail-closed to Standard)
+    const bool vipOk = (ticket.plan == "vip") && aegis_sec::VerifyLaunchTicketPlan(ticket);
+    st.vipAuthorized.store(vipOk, std::memory_order_release);
+
     // Send 2-byte ACK so Aegis.exe knows the ticket was received & verified cleanly
     const char ack[2] = { 'O', 'K' };
     DWORD ackWrote = 0;
@@ -381,6 +396,14 @@ inline void StartWatchdog(std::atomic<bool>* requestExitFlag) {
                     ReportTamperAndDie("client_sig_forgery", "heartbeat_signature_mismatch", requestExitFlag);
                     return;
                 }
+
+                // Refresh live subscription plan from ECDSA-signed heartbeat plan proof
+                const std::string hbPlan = root.GetString("plan");
+                const std::string hbPlanSig = root.GetString("planSig");
+                const bool liveVip = (hbPlan == "vip") &&
+                    aegis_sec::VerifyHeartbeatPlan(nonce, serverTime, s.ticket.sessionId,
+                                                   s.localHwid, hbPlan, hbPlanSig);
+                s.vipAuthorized.store(liveVip, std::memory_order_release);
             }
 #endif
         }
@@ -402,7 +425,18 @@ inline void Shutdown() {
     aegis_sec::SecureZeroString(st.ticket.sessionId);
     aegis_sec::SecureZeroString(st.ticket.ticketId);
     aegis_sec::SecureZeroString(st.ticket.sig);
+    aegis_sec::SecureZeroString(st.ticket.planSig);
+    st.vipAuthorized.store(false, std::memory_order_release);
     st.authorized = false;
+}
+
+inline bool IsVipPlan() {
+    const auto& st = detail::State();
+    return st.authorized && st.vipAuthorized.load(std::memory_order_acquire);
+}
+
+inline const char* ActivePlanName() {
+    return IsVipPlan() ? "VIP" : "STANDARD";
 }
 
 } // namespace aegis_guard

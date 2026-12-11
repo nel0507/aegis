@@ -232,6 +232,20 @@ int Run(const wchar_t* processName)
                         g_fastSpeedKeyHeld = true;
                     }
                 }
+                else if (g_bindTarget == 12) {
+                    if (aegis_guard::IsVipPlan()) {
+                        const bool taken = bound == settings.menuKey || bound == settings.exitKey ||
+                                           bound == settings.aimToggleKey ||
+                                           bound == settings.silentToggleKey ||
+                                           bound == settings.screenshotKey ||
+                                           bound == settings.espToggleKey ||
+                                           bound == settings.fastDropKey ||
+                                           bound == settings.fastSpeedKey;
+                        if (!taken) {
+                            settings.telekillKey = bound;
+                        }
+                    }
+                }
                 else { settings.aimKey = bound; }
                 SaveConfig(settings);
             }
@@ -353,6 +367,7 @@ int Run(const wchar_t* processName)
         std::printf("game window not found\n");
         return 1;
     }
+    g_gameHwnd = ws.best;
     SyncStreamProof(ov.hwnd, settings.streamProof, true);
 
     // Start hidden: the loop below is the only place allowed to show the
@@ -400,8 +415,10 @@ int Run(const wchar_t* processName)
             std::printf("menu %s\n", g_menuOpen ? "open" : "closed");
             std::fflush(stdout);
             LONG_PTR ex = GetWindowLongPtrW(ov.hwnd, GWL_EXSTYLE);
-            if (g_menuOpen)
+            if (g_menuOpen) {
                 ex &= ~static_cast<LONG_PTR>(WS_EX_TRANSPARENT | WS_EX_NOACTIVATE);
+                ResetTelekill(false, 0);
+            }
             else
                 ex |= static_cast<LONG_PTR>(WS_EX_TRANSPARENT | WS_EX_NOACTIVATE);
             SetWindowLongPtrW(ov.hwnd, GWL_EXSTYLE, ex);
@@ -550,10 +567,12 @@ int Run(const wchar_t* processName)
                 DisarmFastDropHook(settings);
                 DisarmFastSpeed(settings);
                 FastDropReleaseInputs("window lost");
+                ResetTelekill(false, 0);
                 ShowWindow(ov.hwnd, SW_HIDE);
                 Sleep(50);
                 continue;
             }
+            g_gameHwnd = ws.best;
         }
 
         const ULONGLONG now2 = GetTickCount64();
@@ -578,6 +597,7 @@ int Run(const wchar_t* processName)
             DisarmFastDropHook(settings);
             DisarmFastSpeed(settings);
             FastDropReleaseInputs("focus lost");
+            ResetTelekill(false, 0);
             ShowWindow(ov.hwnd, SW_HIDE);
 
             // A screenshot key pressed in another app must not fire later,
@@ -958,6 +978,25 @@ int Run(const wchar_t* processName)
                                 KeyName(bound), bound);
                     SaveConfig(settings);
                 }
+            } else if (g_bindTarget == 12) {
+                if (aegis_guard::IsVipPlan()) {
+                    const bool taken = bound == settings.menuKey || bound == settings.exitKey ||
+                                       bound == settings.aimToggleKey ||
+                                       bound == settings.silentToggleKey ||
+                                       bound == settings.screenshotKey ||
+                                       bound == settings.espToggleKey ||
+                                       bound == settings.fastDropKey ||
+                                       bound == settings.fastSpeedKey;
+                    if (taken) {
+                        std::printf("telekill key %s already drives another action - kept %s\n",
+                                    KeyName(bound), KeyName(settings.telekillKey));
+                    } else {
+                        settings.telekillKey = bound;
+                        std::printf("telekill key bound to %s (0x%02X)\n",
+                                    KeyName(bound), bound);
+                        SaveConfig(settings);
+                    }
+                }
             } else {
                 settings.aimKey = bound;
                 std::printf("aim key bound to %s (0x%02X)\n",
@@ -1311,6 +1350,7 @@ int Run(const wchar_t* processName)
     }
 
 done:
+    ResetTelekill(false, 0);
     ShutdownFastDropHook();
     ShutdownSilentAim();
     DestroySurface(ov);
