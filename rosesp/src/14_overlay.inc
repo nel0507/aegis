@@ -54,9 +54,10 @@ std::atomic<bool> g_requestExit{ false };
 bool g_menuKeyHeld = false;
 char g_attachStatus[64] = "Starting...";
 bool g_exitKeyHeld = false;
-bool g_aimToggleKeyHeld = false;
-bool g_silentToggleKeyHeld = false;
 bool g_espToggleKeyHeld = false;
+bool g_espHoldDown = false;
+bool g_silentToggled = false;
+bool g_silentKeyPrev = false;
 
 // Fast Drop runtime. Drives the NeoX collision.character physics controller via
 // .data PyMethodDef / PyGetSetDef hooks (setWalkDirection, setFallSpeed,
@@ -96,6 +97,17 @@ float    g_fastDropLastAppliedFall = 0.0f;
 float    g_fastDropLastOrigGrav = 0.0f;
 float    g_fastDropLastOrigWalkY = 0.0f;
 float    g_fastDropLastOrigVVel = 0.0f;
+
+// Resolves local airborne phase using live Character fallSpeed telemetry as
+// a canopy fallback: ros64.exe keeps fallPhase > 0 even after the parachute
+// opens (where fallSpeed drops to 60..96 vs ~570 in freefall).
+inline int EffectiveFastDropAirPhase(int entityAirPhase)
+{
+    if (entityAirPhase == 2 &&
+        g_fastDropLastOrigFall > 0.5f && g_fastDropLastOrigFall < 220.0f)
+        return 3;
+    return entityAirPhase;
+}
 
 int   g_fastDropSign = 1;             // +1 = positive mouse dy looks down
 float g_fastDropLastStepDeg = 0.0f;   // "down" degrees the last push asked for

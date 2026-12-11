@@ -121,9 +121,10 @@ void ResolveRiders(EntityList& entities, const Camera& cam, uint32_t localId,
                 }
             }
 
-            // 2. Otherwise match nearest unmatched vehicle model within 65u horiz.
+            // 2. Otherwise match nearest unmatched vehicle model within tight 22u horiz
+            //    so adjacent parked bikes in a garage never swap SpaceNodes.
             if (bestFm < 0) {
-                float bestD2 = 65.0f * 65.0f;
+                float bestD2 = 22.0f * 22.0f;
                 for (size_t fi = 0; fi < g_frameVehicleModels.size(); ++fi) {
                     const FrameVehicleModel& fm = g_frameVehicleModels[fi];
                     if (fm.matched)
@@ -132,7 +133,7 @@ void ResolveRiders(EntityList& entities, const Camera& cam, uint32_t localId,
                     const float dy = fm.origin[1] - v.pos[1];
                     const float dz = fm.origin[2] - v.pos[2];
                     const float h2 = dx * dx + dz * dz;
-                    if (h2 < bestD2 && std::fabs(dy) <= 40.0f) {
+                    if (h2 < bestD2 && std::fabs(dy) <= 18.0f) {
                         bestD2 = h2;
                         bestFm = static_cast<int>(fi);
                     }
@@ -490,15 +491,8 @@ void ResolveRiders(EntityList& entities, const Camera& cam, uint32_t localId,
             }
         }
 
-        // Fallback for vehicle riders whose seated skeletal mesh is not streamed
-        // or stopped ticking: synthesize a seated placeholder skeleton directly
-        // at the live vehicle seat position and vehicle yaw.
-        if (e.riding && !e.hasPose) {
-            BuildSeatedPlaceholderSkeleton(e.pos, e.yaw, e.pose);
-            e.hasPose = true;
-            e.poseFromRig = false;
-            e.skelIndex = -1;
-        }
+        // Vehicle riders without a live streamed humanoid rig do not fabricate a
+        // placeholder seated skeleton (keeps vehicle ESP clean of phantom bones).
     }
 
     // Feed motion tracker AFTER live vehicle / parachute / rig transforms are
@@ -530,18 +524,18 @@ void ResolveRiders(EntityList& entities, const Camera& cam, uint32_t localId,
 
         auto mo = g_motion.find(v.id);
         const float vehSpeed = (mo != g_motion.end()) ? mo->second.speed : 0.0f;
+        const bool vehSettled = (nowMs - st.firstSeen >= kSettleMs);
 
-        // Require real driving speed (> 1.8 m/s) or steering while moving so
-        // suspension wobble or a coasting empty car NEVER spawns a ghost rider.
-        const bool fastMove = (vehSpeed > 18.0f);
+        // Require settled vehicle + real horizontal driving speed or sustained travel so
+        // parked / newly streamed bikes NEVER spawn phantom riders or skeletons.
+        const bool fastMove = vehSettled && (vehSpeed > 26.0f);
 
         bool slowMove = false;
         if (nowMs - st.anchorTime >= 1000) {
             const float ax = v.pos[0] - st.anchorPos[0];
-            const float ay = v.pos[1] - st.anchorPos[1];
             const float az = v.pos[2] - st.anchorPos[2];
-            const float disp = std::sqrt(ax * ax + ay * ay + az * az);
-            if (nowMs - st.firstSeen >= 400 && disp > 14.0f && disp < 400.0f)
+            const float dispH = std::sqrt(ax * ax + az * az);
+            if (vehSettled && dispH > 22.0f && dispH < 400.0f)
                 slowMove = true;
             std::memcpy(st.anchorPos, v.pos, sizeof(st.anchorPos));
             st.anchorTime = nowMs;
@@ -549,7 +543,7 @@ void ResolveRiders(EntityList& entities, const Camera& cam, uint32_t localId,
 
         const float dYaw = std::fabs(WrapPi(v.yaw - st.lastYaw));
         st.lastYaw = v.yaw;
-        const bool yawMove = (nowMs - st.firstSeen >= 500 && vehSpeed > 6.0f && dYaw > 0.04f);
+        const bool yawMove = vehSettled && (vehSpeed > 10.0f && dYaw > 0.04f);
 
         if (fastMove || slowMove || yawMove) {
             st.lastActiveAt = nowMs;
@@ -630,6 +624,9 @@ void ResolveRiders(EntityList& entities, const Camera& cam, uint32_t localId,
         rider.vehicleEntId = v.id;
         rider.bodyHeight = 20.0f;
         rider.model = "rider";
+        rider.hasHpField = false;
+        rider.hp = 0;
+        rider.maxHp = 0;
         ComputeVehicleSeatPos(v, 0, rider.pos);
 
         bool boundRealRig = false;
@@ -651,8 +648,7 @@ void ResolveRiders(EntityList& entities, const Camera& cam, uint32_t localId,
         }
         updateDist(rider);
         if (!boundRealRig) {
-            BuildSeatedPlaceholderSkeleton(rider.pos, v.yaw, rider.pose);
-            rider.hasPose = true;
+            rider.hasPose = false;
             rider.poseFromRig = false;
             rider.skelIndex = -1;
         }

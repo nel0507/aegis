@@ -382,21 +382,23 @@ inline void DrawWindowShell(ImDrawList* draw, const ImVec2& pos, const ImVec2& s
         draw->AddText(tagMin + ImVec2(7.0f, 1.0f), g_state.accent_bright.to_u32(0.92f), planPill);
     }
 
-    // Header telemetry, right-aligned: attach state and frame rate. Lives in
-    // the header rather than the sidebar card so the footer can carry the
-    // account identity the ticket asks for.
+    // Telemetry strip along the bottom of the main pane, aligned with the
+    // sidebar footer card so it never collides with header subtabs, the menu
+    // hotkey pill, or the close button on any plan or tab width.
     if (statusValue && statusValue[0]) {
-        const float hLeft = pos.x + sidebarW + 20.0f;
-        const float hRight = pos.x + size.x - 18.0f;
+        const float sLeft = pos.x + sidebarW + 16.0f;
+        const float sRight = pos.x + size.x - 16.0f;
         const ImVec2 vSz = ImGui::CalcTextSize(statusValue);
-        const float vx = (std::max)(hLeft, hRight - vSz.x);
-        const float vy = pos.y + (headerH - vSz.y) * 0.5f - 2.0f;
-        draw->PushClipRect(ImVec2(hLeft, pos.y + 2.0f), ImVec2(hRight + 2.0f, pos.y + headerH - 2.0f), true);
+        const float vy = pos.y + size.y - 28.0f + (16.0f - vSz.y) * 0.5f;
+        const float vx = (std::max)(sLeft + 14.0f, sRight - vSz.x);
+        draw->PushClipRect(ImVec2(sLeft, pos.y + size.y - 32.0f), ImVec2(sRight + 2.0f, pos.y + size.y - 8.0f), true);
         if (statusLabel && statusLabel[0]) {
             const ImVec2 lSz = ImGui::CalcTextSize(statusLabel);
             draw->AddText(ImVec2(vx - lSz.x - 10.0f, vy), g_state.text.to_u32(0.82f), statusLabel);
         }
-        draw->AddText(ImVec2(vx, vy), g_state.text_disabled.to_u32(), statusValue);
+        draw->AddCircleFilled(ImVec2(vx - 10.0f, vy + vSz.y * 0.5f + 0.5f), 2.8f,
+                              g_state.accent_bright.to_u32(0.85f), 12);
+        draw->AddText(ImVec2(vx, vy), g_state.text_disabled.to_u32(0.92f), statusValue);
         draw->PopClipRect();
     }
 
@@ -448,7 +450,6 @@ inline void DrawWindowShell(ImDrawList* draw, const ImVec2& pos, const ImVec2& s
             g_state.accent_color.to_u32(0.0f), g_state.accent_bright.to_u32(0.95f),
             g_state.accent_bright.to_u32(0.95f), g_state.accent_color.to_u32(0.0f));
     }
-    draw->PopClipRect();
 }
 
 inline void GroupTitle(const char* name)

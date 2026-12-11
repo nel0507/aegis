@@ -91,6 +91,15 @@ struct FastDropSharedData {
     uint64_t touchGroundPyObj[5]; // +0x160 CPython 2.7 PyCFunctionObject (0x28 bytes)
     uint64_t touchGroundMl[4];    // +0x188 CPython 2.7 PyMethodDef (0x20 bytes)
     char     touchGroundName[16]; // +0x1A8 "aegis_tg\0"
+    // Canopy boost control & walkDir.y restore (+0x1B8 .. +0x1D7)
+    uint32_t allowCanopy;         // +0x1B8 1 = allow & boost parachute canopy descent
+    uint32_t hasSavedWalkY;       // +0x1BC 1 = savedWalkY holds raw Character+0x140
+    uint32_t walkYApplied;        // +0x1C0 1 = Character+0x140 currently overridden
+    float    savedWalkY;          // +0x1C4 unscaled Character+0x140
+    float    canopyThresh;        // +0x1C8 220.0f (< 220 -> parachute canopy physics)
+    float    canopyGravFloor;     // +0x1CC -650.0f (canopy gravity floor before speedMult)
+    float    canopyVVelFrac;      // +0x1D0 0.75f (instant verticalVelocity floor fraction)
+    uint32_t reserved2;           // +0x1D4
 };
 
 static_assert(offsetof(FastDropSharedData, hookPage) == 0x20, "");
@@ -103,7 +112,8 @@ static_assert(offsetof(FastDropSharedData, moveSpeedArmed) == 0xE8, "");
 static_assert(offsetof(FastDropSharedData, moveSpeedCalls) == 0x110, "");
 static_assert(offsetof(FastDropSharedData, pyObjectCallAddr) == 0x130, "");
 static_assert(offsetof(FastDropSharedData, touchGroundPyObj) == 0x160, "");
-static_assert(sizeof(FastDropSharedData) == 0x1B8, "");
+static_assert(offsetof(FastDropSharedData, allowCanopy) == 0x1B8, "");
+static_assert(sizeof(FastDropSharedData) == 0x1D8, "");
 
 struct FastSpeedFrameUpdate {
     uint32_t moveSpeedArmed;
@@ -162,11 +172,12 @@ struct FastDropTelemetry {
 static_assert(sizeof(FastDropTelemetry) == 0x58, "");
 
 constexpr size_t   kFastDropStubStartOff = 0x0200;
-constexpr size_t   kFastDropPageSize     = 0x1000;
+constexpr size_t   kFastDropPageSize     = 0x2000;
 constexpr uint64_t kFastDropPageMagicV1  = 0x524F534644524F50ULL; // legacy 4-slot page
 constexpr uint64_t kFastDropPageMagicV2  = 0x524F534644525032ULL; // 5-slot Drop+Speed page
 constexpr uint64_t kFastDropPageMagicV3  = 0x524F534644525033ULL; // legacy slow-fall page
-constexpr uint64_t kFastDropPageMagic    = 0x524F534644525034ULL; // Drop+Speed+LandingProxy page
+constexpr uint64_t kFastDropPageMagicV4  = 0x524F534644525034ULL; // Drop+Speed+LandingProxy page
+constexpr uint64_t kFastDropPageMagic    = 0x524F534644525035ULL; // Drop+CanopyFix+Speed+LandingProxy page
 static_assert(sizeof(FastDropSharedData) <= kFastDropStubStartOff, "");
 
 struct FastDropStubMap {
@@ -515,6 +526,49 @@ void EmitFastSpeedNoFallBlock(SilentX64Emit& e)
     e.bind(doneNoFall);
 }
 
+// Computes boosted fallSpeed in xmm0 (raw positive fallSpeed input, r10 = page0).
+// Jumps to skipJumps if <= minPosFall or (canopy && !allowCanopy).
+// Under canopy (0.5 < fall < canopyThresh), floors to minBoostFall before scaling.
+void EmitFastDropComputeFall(SilentX64Emit& e, std::vector<size_t>& skipJumps)
+{
+    std::vector<size_t> notCanopyJumps;
+    e.comissMem(0, 10, offsetof(FastDropSharedData, minPosFall));
+    e.jcc(0x86, skipJumps);                              // jbe
+    e.jcc(0x8A, skipJumps);                              // jp
+
+    e.comissMem(0, 10, offsetof(FastDropSharedData, canopyThresh));
+    e.jcc(0x83, notCanopyJumps);                         // jae (>= 220.0f: freefall)
+    e.cmpDwordR10Zero(offsetof(FastDropSharedData, allowCanopy));
+    e.jcc(0x84, skipJumps);
+    e.maxssMem(0, 10, offsetof(FastDropSharedData, minBoostFall));
+
+    e.bind(notCanopyJumps);
+    e.mulssMem(0, 10, offsetof(FastDropSharedData, speedMult));
+}
+
+// Computes boosted gravity in xmm0 (raw negative gravity input, r10 = page0).
+// Jumps to skipJumps if >= minNegVel or (canopy && !allowCanopy).
+// Under canopy, floors negative gravity to canopyGravFloor before scaling.
+void EmitFastDropComputeGrav(SilentX64Emit& e, std::vector<size_t>& skipJumps)
+{
+    std::vector<size_t> freefallJumps;
+    e.comissMem(0, 10, offsetof(FastDropSharedData, minNegVel));
+    e.jcc(0x83, skipJumps);                              // jae (>= -0.5f)
+    e.jcc(0x8A, skipJumps);                              // jp
+
+    e.cmpDwordR10Zero(offsetof(FastDropSharedData, hasSavedFall));
+    e.jcc(0x84, freefallJumps);
+    e.movssLoad(1, 10, offsetof(FastDropSharedData, savedFallSpeed));
+    e.comissMem(1, 10, offsetof(FastDropSharedData, canopyThresh));
+    e.jcc(0x83, freefallJumps);                          // jae (>= 220.0f: freefall)
+    e.cmpDwordR10Zero(offsetof(FastDropSharedData, allowCanopy));
+    e.jcc(0x84, skipJumps);
+    e.minssMem(0, 10, offsetof(FastDropSharedData, canopyGravFloor));
+
+    e.bind(freefallJumps);
+    e.mulssMem(0, 10, offsetof(FastDropSharedData, speedMult));
+}
+
 FastDropStubMap EmitFastDropStubs(uint8_t* page, size_t pageSize)
 {
     FastDropStubMap m{};
@@ -552,10 +606,7 @@ FastDropStubMap EmitFastDropStubs(uint8_t* page, size_t pageSize)
         e.jcc(0x84, doneJumps);
         e.cmpByteRegZero(3, kCharOnGroundOff);
         e.jcc(0x85, doneJumps);
-        e.comissMem(0, 10, offsetof(FastDropSharedData, minPosFall));
-        e.jcc(0x86, doneJumps);                          // jbe
-        e.jcc(0x8A, doneJumps);                          // jp
-        e.mulssMem(0, 10, offsetof(FastDropSharedData, speedMult));
+        EmitFastDropComputeFall(e, doneJumps);
         e.movssStore(10, offsetof(FastDropSharedData, lastAppliedFall), 0);
         EmitFastDropEncodeStore(e, kCharFallSpeedValOff);
         e.movMemR10Imm32(offsetof(FastDropSharedData, overrideApplied), 1u);
@@ -598,10 +649,11 @@ FastDropStubMap EmitFastDropStubs(uint8_t* page, size_t pageSize)
         e.jcc(0x84, doneJumps);
         e.cmpByteRegZero(3, kCharOnGroundOff);
         e.jcc(0x85, doneJumps);
-        e.comissMem(0, 10, offsetof(FastDropSharedData, minNegVel));
-        e.jcc(0x83, doneJumps);                          // jae (>= -0.5f)
-        e.jcc(0x8A, doneJumps);                          // jp
-        e.mulssMem(0, 10, offsetof(FastDropSharedData, speedMult));
+        e.movR64FromReg(8, 3, kCharGravityKeyOff);
+        e.bytes({ 0x4D, 0x85, 0xC0 });
+        e.jcc(0x84, doneJumps);
+        e.bytes({ 0x41, 0x8B, 0x08 });
+        EmitFastDropComputeGrav(e, doneJumps);
         e.movssStore(10, offsetof(FastDropSharedData, lastAppliedGrav), 0);
         EmitFastDropEncodeStore(e, kCharGravityValOff);
         e.movMemR10Imm32(offsetof(FastDropSharedData, overrideApplied), 1u);
@@ -687,6 +739,8 @@ FastDropStubMap EmitFastDropStubs(uint8_t* page, size_t pageSize)
         e.movMemR10FromR32(offsetof(FastDropSharedData, lastOnGround), 0);
         e.movssLoad(0, 3, kCharWalkDirYOff);
         e.movssStore(10, offsetof(FastDropSharedData, lastOrigWalkY), 0);
+        e.movssStore(10, offsetof(FastDropSharedData, savedWalkY), 0);
+        e.movMemR10Imm32(offsetof(FastDropSharedData, hasSavedWalkY), 1u);
 
         // Reset saved state if C++ Character* changed (new match / respawn)
         e.cmpR64MemR10(3, offsetof(FastDropSharedData, trackedChar));
@@ -695,6 +749,9 @@ FastDropStubMap EmitFastDropStubs(uint8_t* page, size_t pageSize)
         e.movMemR10Imm32(offsetof(FastDropSharedData, overrideApplied), 0u);
         e.movMemR10Imm32(offsetof(FastDropSharedData, hasSavedFall), 0u);
         e.movMemR10Imm32(offsetof(FastDropSharedData, hasSavedGrav), 0u);
+        e.movMemR10Imm32(offsetof(FastDropSharedData, walkYApplied), 0u);
+        e.movMemR10Imm32(offsetof(FastDropSharedData, hasSavedWalkY), 0u);
+        e.movMemR10Imm32(offsetof(FastDropSharedData, walkYApplied), 0u);
         e.movMemR10Imm32(offsetof(FastDropSharedData, moveSpeedApplied), 0u);
         e.movMemR10Imm32(offsetof(FastDropSharedData, hasSavedWalk), 0u);
         e.movMemR10Imm32(offsetof(FastDropSharedData, hasSavedFallThresh), 0u);
@@ -706,11 +763,23 @@ FastDropStubMap EmitFastDropStubs(uint8_t* page, size_t pageSize)
         EmitFastSpeedHorizBlock(e);
         EmitFastSpeedNoFallBlock(e);
 
-        // Active only when armed != 0 AND airborne (onGround == 0)
+        // Active only when armed != 0 AND airborne (onGround == 0) AND
+        // (not under canopy OR allowCanopy != 0)
         e.cmpDwordR10Zero(offsetof(FastDropSharedData, armed));
         e.jcc(0x84, restoreJumps);
         e.cmpByteRegZero(3, kCharOnGroundOff);
         e.jcc(0x85, restoreJumps);
+        {
+            std::vector<size_t> activeContinueJumps;
+            e.cmpDwordR10Zero(offsetof(FastDropSharedData, hasSavedFall));
+            e.jcc(0x84, activeContinueJumps);
+            e.movssLoad(0, 10, offsetof(FastDropSharedData, savedFallSpeed));
+            e.comissMem(0, 10, offsetof(FastDropSharedData, canopyThresh));
+            e.jcc(0x83, activeContinueJumps);              // jae (>= 220: freefall)
+            e.cmpDwordR10Zero(offsetof(FastDropSharedData, allowCanopy));
+            e.jcc(0x84, restoreJumps);
+            e.bind(activeContinueJumps);
+        }
 
         // Snapshot unboosted fallSpeed / gravity if not yet saved
         {
@@ -742,66 +811,114 @@ FastDropStubMap EmitFastDropStubs(uint8_t* page, size_t pageSize)
             e.bind(skipSnapJumps);
         }
 
-        // Apply boosted fallSpeed = savedFallSpeed * speedMult
+        // Apply boosted fallSpeed = max(savedFallSpeed, canopy?minBoostFall:0) * speedMult
         {
             std::vector<size_t> skipFallApply;
             e.cmpDwordR10Zero(offsetof(FastDropSharedData, hasSavedFall));
             e.jcc(0x84, skipFallApply);
             e.movssLoad(0, 10, offsetof(FastDropSharedData, savedFallSpeed));
-            e.comissMem(0, 10, offsetof(FastDropSharedData, minPosFall));
-            e.jcc(0x86, skipFallApply);
-            e.jcc(0x8A, skipFallApply);
             e.movR64FromReg(8, 3, kCharFallSpeedKeyOff);
             e.bytes({ 0x4D, 0x85, 0xC0 });
             e.jcc(0x84, skipFallApply);
             e.bytes({ 0x41, 0x8B, 0x08 });
-            e.mulssMem(0, 10, offsetof(FastDropSharedData, speedMult));
+            EmitFastDropComputeFall(e, skipFallApply);
             e.movssStore(10, offsetof(FastDropSharedData, lastAppliedFall), 0);
             EmitFastDropEncodeStore(e, kCharFallSpeedValOff);
             e.movMemR10Imm32(offsetof(FastDropSharedData, overrideApplied), 1u);
             e.bind(skipFallApply);
         }
 
-        // Apply boosted gravity = savedGravity * speedMult
+        // Apply boosted gravity = min(savedGravity, canopy?canopyGravFloor:0) * speedMult
         {
             std::vector<size_t> skipGravApply;
             e.cmpDwordR10Zero(offsetof(FastDropSharedData, hasSavedGrav));
             e.jcc(0x84, skipGravApply);
             e.movssLoad(0, 10, offsetof(FastDropSharedData, savedGravity));
-            e.comissMem(0, 10, offsetof(FastDropSharedData, minNegVel));
-            e.jcc(0x83, skipGravApply);
-            e.jcc(0x8A, skipGravApply);
             e.movR64FromReg(8, 3, kCharGravityKeyOff);
             e.bytes({ 0x4D, 0x85, 0xC0 });
             e.jcc(0x84, skipGravApply);
             e.bytes({ 0x41, 0x8B, 0x08 });
-            e.mulssMem(0, 10, offsetof(FastDropSharedData, speedMult));
+            EmitFastDropComputeGrav(e, skipGravApply);
             e.movssStore(10, offsetof(FastDropSharedData, lastAppliedGrav), 0);
             EmitFastDropEncodeStore(e, kCharGravityValOff);
             e.movMemR10Imm32(offsetof(FastDropSharedData, overrideApplied), 1u);
             e.bind(skipGravApply);
         }
 
-        // Scale downward walkDir.y (< -0.5f)
+        // WalkDir.y & verticalVelocity control:
+        // Under canopy (savedFallSpeed < canopyThresh), positive walkDir.y (+19.4)
+        // cancels gravity and caps descent to ~5.5 m/s. Override walkDir.y down
+        // to -effFall and kick verticalVelocity past the hover cap.
+        // In freefall (>= canopyThresh), scale downward walkDir.y (< -0.5f).
         {
-            std::vector<size_t> skipWalkY;
+            std::vector<size_t> doneWalkY;
+            std::vector<size_t> freefallWalkY;
+
+            e.cmpDwordR10Zero(offsetof(FastDropSharedData, hasSavedFall));
+            e.jcc(0x84, freefallWalkY);
+            e.movssLoad(0, 10, offsetof(FastDropSharedData, savedFallSpeed));
+            e.comissMem(0, 10, offsetof(FastDropSharedData, minPosFall));
+            e.jcc(0x86, freefallWalkY);
+            e.jcc(0x8A, freefallWalkY);
+            e.comissMem(0, 10, offsetof(FastDropSharedData, canopyThresh));
+            e.jcc(0x83, freefallWalkY);                  // jae (>= 220: freefall)
+
+            // Canopy walkDir.y = min(-effFall, (origWalkY < -0.5 ? origWalkY * mult : -effFall))
+            e.maxssMem(0, 10, offsetof(FastDropSharedData, minBoostFall));
+            e.mulssMem(0, 10, offsetof(FastDropSharedData, speedMult));
+            e.xorps(1, 1);
+            e.subss(1, 0);                               // xmm1 = -effFall
             e.movssLoad(0, 3, kCharWalkDirYOff);
             e.comissMem(0, 10, offsetof(FastDropSharedData, minNegVel));
-            e.jcc(0x83, skipWalkY);
-            e.jcc(0x8A, skipWalkY);
+            {
+                std::vector<size_t> skipScaleOrigWy;
+                e.jcc(0x83, skipScaleOrigWy);
+                e.jcc(0x8A, skipScaleOrigWy);
+                e.mulssMem(0, 10, offsetof(FastDropSharedData, speedMult));
+                e.minss(1, 0);
+                e.bind(skipScaleOrigWy);
+            }
+            e.movssStore(3, kCharWalkDirYOff, 1);
+            e.movssStore(10, offsetof(FastDropSharedData, lastAppliedWalkY), 1);
+            e.movMemR10Imm32(offsetof(FastDropSharedData, walkYApplied), 1u);
+
+            // Push verticalVelocity (+0x118) downward if still > -effFall * canopyVVelFrac
+            e.mulssMem(1, 10, offsetof(FastDropSharedData, canopyVVelFrac));
+            e.movssLoad(0, 3, kCharVertVelOff);
+            e.movssStore(10, offsetof(FastDropSharedData, lastOrigVVel), 0);
+            e.comiss(0, 1);
+            e.jcc(0x86, doneWalkY);                      // jbe (already faster)
+            e.jcc(0x8A, doneWalkY);                      // jp
+            e.movssStore(3, kCharVertVelOff, 1);
+            e.movssStore(10, offsetof(FastDropSharedData, lastAppliedVVel), 1);
+            e.lockIncR10(offsetof(FastDropSharedData, vvelMods));
+            e.jmp(doneWalkY);
+
+            e.bind(freefallWalkY);
+            e.movssLoad(0, 3, kCharWalkDirYOff);
+            e.comissMem(0, 10, offsetof(FastDropSharedData, minNegVel));
+            e.jcc(0x83, doneWalkY);
+            e.jcc(0x8A, doneWalkY);
             e.mulssMem(0, 10, offsetof(FastDropSharedData, speedMult));
             e.movssStore(3, kCharWalkDirYOff, 0);
             e.movssStore(10, offsetof(FastDropSharedData, lastAppliedWalkY), 0);
-            e.bind(skipWalkY);
+            e.movMemR10Imm32(offsetof(FastDropSharedData, walkYApplied), 1u);
+            e.bind(doneWalkY);
         }
 
         e.lockIncR10(offsetof(FastDropSharedData, walkMods));
         e.jmp(doneJumps);
 
-        // Restore branch (disarmed or onGround)
+        // Restore branch (disarmed, onGround, or canopy open with canopy boost off)
         e.bind(restoreJumps);
-        e.cmpDwordR10Zero(offsetof(FastDropSharedData, overrideApplied));
-        e.jcc(0x84, doneJumps);
+        {
+            std::vector<size_t> needRestoreJumps;
+            e.cmpDwordR10Zero(offsetof(FastDropSharedData, overrideApplied));
+            e.jcc(0x85, needRestoreJumps);
+            e.cmpDwordR10Zero(offsetof(FastDropSharedData, walkYApplied));
+            e.jcc(0x84, doneJumps);
+            e.bind(needRestoreJumps);
+        }
 
         {
             std::vector<size_t> skipFallRest;
@@ -828,6 +945,34 @@ FastDropStubMap EmitFastDropStubs(uint8_t* page, size_t pageSize)
             e.movssStore(10, offsetof(FastDropSharedData, lastAppliedGrav), 0);
             EmitFastDropEncodeStore(e, kCharGravityValOff);
             e.bind(skipGravRest);
+        }
+        {
+            std::vector<size_t> skipWalkYRest;
+            e.cmpDwordR10Zero(offsetof(FastDropSharedData, walkYApplied));
+            e.jcc(0x84, skipWalkYRest);
+            e.cmpDwordR10Zero(offsetof(FastDropSharedData, hasSavedWalkY));
+            e.jcc(0x84, skipWalkYRest);
+            e.movssLoad(0, 10, offsetof(FastDropSharedData, savedWalkY));
+            e.movssStore(3, kCharWalkDirYOff, 0);
+            e.movssStore(10, offsetof(FastDropSharedData, lastAppliedWalkY), 0);
+            e.bind(skipWalkYRest);
+            e.movMemR10Imm32(offsetof(FastDropSharedData, walkYApplied), 0u);
+        }
+        {
+            // Clamp verticalVelocity back to [-savedFallSpeed, +inf) so releasing
+            // Fast Drop under canopy immediately resumes normal slow descent.
+            std::vector<size_t> skipVVelRest;
+            e.cmpDwordR10Zero(offsetof(FastDropSharedData, hasSavedFall));
+            e.jcc(0x84, skipVVelRest);
+            e.xorps(0, 0);
+            e.subssMem(0, 10, offsetof(FastDropSharedData, savedFallSpeed));
+            e.movssLoad(1, 3, kCharVertVelOff);
+            e.comiss(1, 0);
+            e.jcc(0x83, skipVVelRest);                   // jae (>= -savedFallSpeed)
+            e.jcc(0x8A, skipVVelRest);                   // jp
+            e.movssStore(3, kCharVertVelOff, 0);
+            e.movssStore(10, offsetof(FastDropSharedData, lastAppliedVVel), 0);
+            e.bind(skipVVelRest);
         }
         e.movMemR10Imm32(offsetof(FastDropSharedData, overrideApplied), 0u);
         e.lockIncR10(offsetof(FastDropSharedData, restores));
@@ -868,6 +1013,8 @@ FastDropStubMap EmitFastDropStubs(uint8_t* page, size_t pageSize)
         e.movMemR10Imm32(offsetof(FastDropSharedData, overrideApplied), 0u);
         e.movMemR10Imm32(offsetof(FastDropSharedData, hasSavedFall), 0u);
         e.movMemR10Imm32(offsetof(FastDropSharedData, hasSavedGrav), 0u);
+        e.movMemR10Imm32(offsetof(FastDropSharedData, walkYApplied), 0u);
+        e.movMemR10Imm32(offsetof(FastDropSharedData, hasSavedWalkY), 0u);
         e.movMemR10Imm32(offsetof(FastDropSharedData, moveSpeedApplied), 0u);
         e.movMemR10Imm32(offsetof(FastDropSharedData, hasSavedWalk), 0u);
         e.movMemR10Imm32(offsetof(FastDropSharedData, hasSavedFallThresh), 0u);
@@ -1004,7 +1151,7 @@ bool FastDropPageLooksOurs(uint64_t page, bool* outIsV2 = nullptr, bool* outIsV4
     uint64_t self = 0;
     if (!Read(page + offsetof(FastDropSharedData, magic), magic))
         return false;
-    const bool isV4 = (magic == kFastDropPageMagic);
+    const bool isV4 = (magic == kFastDropPageMagic) || (magic == kFastDropPageMagicV4);
     const bool isV2 = isV4 || (magic == kFastDropPageMagicV3) || (magic == kFastDropPageMagicV2);
     if (!isV2 && magic != kFastDropPageMagicV1)
         return false;
@@ -1022,22 +1169,30 @@ void RestoreFastDropCharFromHost(uint64_t page)
     if (!page || !g_proc || !g_writeOk)
         return;
     uint64_t ch = 0;
-    uint32_t applied = 0;
     if (!Read(page + offsetof(FastDropSharedData, trackedChar), ch) || !ch)
         return;
-    if (!Read(page + offsetof(FastDropSharedData, overrideApplied), applied) || !applied)
+
+    uint32_t applied = 0;
+    uint32_t wyApplied = 0;
+    Read(page + offsetof(FastDropSharedData, overrideApplied), applied);
+    Read(page + offsetof(FastDropSharedData, walkYApplied), wyApplied);
+    if (!applied && !wyApplied)
         return;
 
     uint32_t hasFall = 0;
     uint32_t hasGrav = 0;
+    uint32_t hasWalkY = 0;
     float savedFall = 0.0f;
     float savedGrav = 0.0f;
+    float savedWalkY = 0.0f;
     Read(page + offsetof(FastDropSharedData, hasSavedFall), hasFall);
     Read(page + offsetof(FastDropSharedData, hasSavedGrav), hasGrav);
+    Read(page + offsetof(FastDropSharedData, hasSavedWalkY), hasWalkY);
     Read(page + offsetof(FastDropSharedData, savedFallSpeed), savedFall);
     Read(page + offsetof(FastDropSharedData, savedGravity), savedGrav);
+    Read(page + offsetof(FastDropSharedData, savedWalkY), savedWalkY);
 
-    if (hasFall && std::isfinite(savedFall)) {
+    if (applied && hasFall && std::isfinite(savedFall)) {
         uint64_t keyPtr = 0;
         uint32_t key32 = 0;
         if (Read(ch + kCharFallSpeedKeyOff, keyPtr) && keyPtr && Read(keyPtr, key32)) {
@@ -1047,7 +1202,7 @@ void RestoreFastDropCharFromHost(uint64_t page)
             SilentWriteRaw(ch + kCharFallSpeedValOff, &bits, sizeof(bits));
         }
     }
-    if (hasGrav && std::isfinite(savedGrav)) {
+    if (applied && hasGrav && std::isfinite(savedGrav)) {
         uint64_t keyPtr = 0;
         uint32_t key32 = 0;
         if (Read(ch + kCharGravityKeyOff, keyPtr) && keyPtr && Read(keyPtr, key32)) {
@@ -1057,7 +1212,20 @@ void RestoreFastDropCharFromHost(uint64_t page)
             SilentWriteRaw(ch + kCharGravityValOff, &bits, sizeof(bits));
         }
     }
+    if (wyApplied && hasWalkY && std::isfinite(savedWalkY))
+        SilentWriteRaw(ch + kCharWalkDirYOff, &savedWalkY, sizeof(savedWalkY));
+
+    // Clamp verticalVelocity back to [-savedFallSpeed, +inf) so canopy stops immediately.
+    if (hasFall && std::isfinite(savedFall) && savedFall > 0.5f) {
+        float curVv = 0.0f;
+        if (Read(ch + kCharVertVelOff, curVv) && std::isfinite(curVv) && curVv < -savedFall) {
+            const float clampedVv = -savedFall;
+            SilentWriteRaw(ch + kCharVertVelOff, &clampedVv, sizeof(clampedVv));
+        }
+    }
+
     const uint32_t zero = 0u;
+    SilentWriteRaw(page + offsetof(FastDropSharedData, walkYApplied), &zero, sizeof(zero));
     SilentWriteRaw(page + offsetof(FastDropSharedData, overrideApplied), &zero, sizeof(zero));
 }
 
@@ -1201,13 +1369,18 @@ bool FastDropRestoreStalePage(uint64_t& pageOut, uint64_t ignorePage = 0)
             continue;
         if (cur == g_base + kFastDropSlots[i].origRva)
             continue;
-        const uint64_t cand = cur & ~0xFFFULL;
-        if (ignorePage && cand == ignorePage)
-            continue;
-        if (FastDropPageLooksOurs(cand, &isV2, &isV3)) {
-            foundPage = cand;
-            break;
+        const uint64_t cands[2] = { cur & ~0xFFFULL, cur & ~0x1FFFULL };
+        for (int ci = 0; ci < 2 && !foundPage; ++ci) {
+            const uint64_t cand = cands[ci];
+            if (ignorePage && cand == ignorePage)
+                continue;
+            if (FastDropPageLooksOurs(cand, &isV2, &isV3)) {
+                foundPage = cand;
+                break;
+            }
         }
+        if (foundPage)
+            break;
     }
     if (!foundPage)
         return false;
@@ -1451,10 +1624,14 @@ bool EnsureFastDropHookInstalled()
     sh.armed              = 0;
     sh.allowLocalPosCheck = 1;
     sh.speedMult          = 1.0f;
-    sh.minBoostFall       = 0.0f;
-    sh.localMaxDistSq     = 10000.0f; // 100 world units (10 m) radius
+    sh.minBoostFall       = 260.0f;
+    sh.localMaxDistSq     = 160000.0f; // 400 world units (40 m) radius
     sh.minNegVel          = -0.5f;
     sh.minPosFall         = 0.5f;
+    sh.allowCanopy        = 1u;
+    sh.canopyThresh       = 220.0f;
+    sh.canopyGravFloor    = -650.0f;
+    sh.canopyVVelFrac     = 0.75f;
     sh.moveSpeedArmed      = 0;
     sh.moveSpeedMult       = 1.0f;
     sh.moveSpeedMinSq      = 1.0e-4f;
@@ -1543,8 +1720,7 @@ void DisarmFastDropHook(const Settings& s)
         const uint32_t zero = 0u;
         SilentWriteRaw(g_fastDropHook.remotePage + offsetof(FastDropSharedData, armed),
                        &zero, sizeof(zero));
-        if (!s.fastDropArmed)
-            RestoreFastDropCharFromHost(g_fastDropHook.remotePage);
+        RestoreFastDropCharFromHost(g_fastDropHook.remotePage);
         std::snprintf(g_fastDropHookStatus, sizeof(g_fastDropHookStatus),
                       "hooked (0x%X) | standby", g_fastDropHook.patchedMask);
     }
@@ -1567,7 +1743,8 @@ void DisarmFastSpeed(const Settings& s)
     if (!s.fastDropArmed && !s.fastSpeedEnabled)
         UninstallFastDropHook();
     std::snprintf(g_fastSpeedStatus, sizeof(g_fastSpeedStatus),
-                  "OFF - %s toggles in game", KeyName(s.fastSpeedKey));
+                  "OFF - %s %s in game", KeyName(s.fastSpeedKey),
+                  s.fastSpeedHoldMode ? "holds" : "toggles");
 }
 
 void ShutdownFastDropHook()
@@ -1676,24 +1853,29 @@ void ApplyForceDrop(Camera& cam, EntityList& entities, Settings& s, int height)
         if (!hookOk || !g_fastDropHook.remotePage)
             return;
         FastDropFrameUpdate upd{};
-        upd.armed              = 0u;
+        upd.armed              = wantArmed ? 1u : 0u;
         upd.allowLocalPosCheck = localPos ? 1u : 0u;
         upd.speedMult          = (std::max)(1.0f, (std::min)(6.0f, speedMult));
-        upd.minBoostFall       = 0.0f;
+        upd.minBoostFall       = 260.0f;
         if (localPos) {
             upd.localPos[0] = localPos[0];
             upd.localPos[1] = localPos[1];
             upd.localPos[2] = localPos[2];
         }
-        upd.localMaxDistSq     = 10000.0f;
+        upd.localMaxDistSq     = 160000.0f;
         upd.minNegVel          = -0.5f;
         upd.minPosFall         = 0.5f;
+        const uint32_t allowCanopyVal = s.fastDropCanopy ? 1u : 0u;
         const uint64_t page = g_fastDropHook.remotePage;
-        SilentWriteRaw(page + offsetof(FastDropSharedData, armed), &upd, sizeof(upd));
-        if (wantArmed) {
-            const uint32_t one = 1u;
-            SilentWriteRaw(page + offsetof(FastDropSharedData, armed), &one, sizeof(one));
-        }
+        SilentWriteRaw(page + offsetof(FastDropSharedData, allowCanopy),
+                       &allowCanopyVal, sizeof(allowCanopyVal));
+        SilentWriteRaw(page + offsetof(FastDropSharedData, allowLocalPosCheck),
+                       &upd.allowLocalPosCheck,
+                       sizeof(upd) - offsetof(FastDropFrameUpdate, allowLocalPosCheck));
+        SilentWriteRaw(page + offsetof(FastDropSharedData, armed),
+                       &upd.armed, sizeof(upd.armed));
+        if (!wantArmed)
+            RestoreFastDropCharFromHost(page);
     };
 
     if (!self || !self->address) {
@@ -1711,30 +1893,40 @@ void ApplyForceDrop(Camera& cam, EntityList& entities, Settings& s, int height)
         return;
     }
 
+    if (self->airPhase <= 1 && g_fastDropLastPhase != self->airPhase) {
+        g_fastDropLastOrigFall    = 0.0f;
+        g_fastDropLastAppliedFall = 0.0f;
+        g_fastDropLastOrigGrav    = 0.0f;
+        g_fastDropLastOrigWalkY   = 0.0f;
+        g_fastDropLastOrigVVel    = 0.0f;
+    }
+
     // fallRate is world units per second; 10 units = 1 m.
     const float rateMps = self->fallRate * 0.1f;
+    const int effPhase = EffectiveFastDropAirPhase(self->airPhase);
     const int prevPhase = g_fastDropLastPhase;
-    g_fastDropLastPhase = self->airPhase;
-    if (prevPhase != self->airPhase)
+    g_fastDropLastPhase = effPhase;
+    if (prevPhase != effPhase)
         WriteStatusLog("drop: phase %d -> %d (fall %.1f m/s)",
-                       prevPhase, self->airPhase, static_cast<double>(rateMps));
+                       prevPhase, effPhase, static_cast<double>(rateMps));
 
-    const bool inFreefall = (self->airPhase == 2);
-    const bool inCanopy   = (self->airPhase == 3 && s.fastDropCanopy);
+    const bool isCanopy   = (effPhase == 3);
+    const bool inFreefall = (effPhase == 2);
+    const bool inCanopy   = isCanopy && s.fastDropCanopy;
     const bool inAirBoost = inFreefall || inCanopy;
 
     if (!inAirBoost) {
         publishHook(false, self->pos, s.fastDropSpeedMult);
-        FastDropReleaseInputs(self->airPhase == 3 ? "canopy" : "not airborne");
+        FastDropReleaseInputs(isCanopy ? "canopy" : "not airborne");
         g_fastDropActive = false;
         if (hookOk)
             std::snprintf(g_fastDropHookStatus, sizeof(g_fastDropHookStatus),
                           "hooked (0x%X) | standby", g_fastDropHook.patchedMask);
-        if (self->airPhase == 3)
+        if (isCanopy)
             std::snprintf(g_fastDropStatus, sizeof(g_fastDropStatus),
                           "canopy open - canopy boost off (peak %.1f m/s)",
                           static_cast<double>(g_fastDropPeakRate));
-        else if (self->airPhase == 1)
+        else if (effPhase == 1)
             std::snprintf(g_fastDropStatus, sizeof(g_fastDropStatus),
                           "armed (%.1fx) - still on the drop plane",
                           static_cast<double>(s.fastDropSpeedMult));
@@ -1745,8 +1937,7 @@ void ApplyForceDrop(Camera& cam, EntityList& entities, Settings& s, int height)
         return;
     }
 
-    const bool keyHeld = (s.fastDropKey != 0 &&
-                          ((GetAsyncKeyState(s.fastDropKey) & 0x8000) != 0));
+    const bool keyHeld = (s.fastDropKey != 0 && IsBindKeyDown(s.fastDropKey));
     const bool keyActive = !s.fastDropHoldMode || keyHeld;
 
     if (!keyActive) {
@@ -1786,7 +1977,7 @@ void ApplyForceDrop(Camera& cam, EntityList& entities, Settings& s, int height)
         g_fastDropLastStepDeg = 0.0f;
         g_fastDropWrongWay = 0;
         WriteStatusLog("drop: engaged phase=%d fall=%.1f m/s mult=%.2fx canopy=%d assist=%d",
-                       self->airPhase, static_cast<double>(rateMps),
+                       effPhase, static_cast<double>(rateMps),
                        static_cast<double>(s.fastDropSpeedMult),
                        s.fastDropCanopy ? 1 : 0, s.fastDropDiveAssist ? 1 : 0);
     }
@@ -1898,7 +2089,7 @@ void ApplyForceDrop(Camera& cam, EntityList& entities, Settings& s, int height)
         WriteStatusLog("drop: phase=%d rate=%.1f peak=%.1f mult=%.2fx mask=0x%X w=%u/%u"
                         " f=%u/%u g=%u/%u v=%u/%u rst=%u skip=%u fall=%.1f->%.1f"
                          " grav=%.1f wy=%.1f vv=%.1f",
-                       self->airPhase,
+                       effPhase,
                        static_cast<double>(rateMps),
                        static_cast<double>(g_fastDropPeakRate),
                        static_cast<double>(mult),
@@ -1921,10 +2112,11 @@ void UpdateFastSpeed(EntityList& entities, Settings& s, bool forceNoFall = false
     if (!s.fastSpeedEnabled && !forceNoFall) {
         if (g_fastSpeedPrevActive || g_fastSpeedActive || g_fastSpeedNoFallActive)
             DisarmFastSpeed(s);
-        else if (!s.fastDropArmed && g_fastDropHook.installed)
+        else if (!s.fastDropArmed && !s.telekillEnabled && g_fastDropHook.installed)
             UninstallFastDropHook();
         std::snprintf(g_fastSpeedStatus, sizeof(g_fastSpeedStatus),
-                      "OFF - %s toggles in game", KeyName(s.fastSpeedKey));
+                      "OFF - %s %s in game", KeyName(s.fastSpeedKey),
+                      s.fastSpeedHoldMode ? "holds" : "toggles");
         return;
     }
 
@@ -1958,10 +2150,12 @@ void UpdateFastSpeed(EntityList& entities, Settings& s, bool forceNoFall = false
         }
     }
 
+    const bool keyHeld = (!s.fastSpeedHoldMode || s.fastSpeedKey == 0 ||
+                          IsBindKeyDown(s.fastSpeedKey));
     const float mult = s.fastSpeedEnabled
         ? (std::max)(0.25f, (std::min)(5.00f, s.fastSpeedMult))
         : 1.0f;
-    const bool wantActive = s.fastSpeedEnabled && (self && self->address) &&
+    const bool wantActive = s.fastSpeedEnabled && keyHeld && (self && self->address) &&
                             (std::fabs(mult - 1.0f) > 0.005f);
 
     // Engage No-Fall protection while on foot (airPhase == 0) for Healer Speed
@@ -1969,18 +2163,18 @@ void UpdateFastSpeed(EntityList& entities, Settings& s, bool forceNoFall = false
     const bool wantNoFall = (self && self->address) && !g_fastDropActive &&
                             (forceNoFall || (s.fastSpeedEnabled && s.fastSpeedNoFall && self->airPhase == 0));
 
-    // Two-step publish on Fast Speed's own block (+0xE8..+0xF7): never touches
-    // Fast Drop's armed flag or dive boost parameters.
+    // Update parameters (+0xEC..+0xF7) before arming so stubs never read
+    // stale speed/flag fields and active speed never flickers off for one frame.
     FastSpeedFrameUpdate upd{};
-    upd.moveSpeedArmed  = 0u;
+    upd.moveSpeedArmed  = wantActive ? 1u : 0u;
     upd.moveSpeedMult   = mult;
     upd.moveSpeedMinSq  = 1.0e-4f;
     upd.moveSpeedNoFall = wantNoFall ? 1u : 0u;
-    SilentWriteRaw(page + offsetof(FastDropSharedData, moveSpeedArmed), &upd, sizeof(upd));
-    if (wantActive) {
-        const uint32_t one = 1u;
-        SilentWriteRaw(page + offsetof(FastDropSharedData, moveSpeedArmed), &one, sizeof(one));
-    }
+    SilentWriteRaw(page + offsetof(FastDropSharedData, moveSpeedMult),
+                   &upd.moveSpeedMult,
+                   sizeof(upd) - offsetof(FastSpeedFrameUpdate, moveSpeedMult));
+    SilentWriteRaw(page + offsetof(FastDropSharedData, moveSpeedArmed),
+                   &upd.moveSpeedArmed, sizeof(upd.moveSpeedArmed));
 
     if (!wantNoFall && g_fastSpeedNoFallActive)
         RestoreFastSpeedNoFallFromHost(page);
@@ -2010,9 +2204,14 @@ void UpdateFastSpeed(EntityList& entities, Settings& s, bool forceNoFall = false
     if (!self || !self->address) {
         std::snprintf(g_fastSpeedStatus, sizeof(g_fastSpeedStatus),
                       "ON (%.2fx) - waiting for your avatar", static_cast<double>(mult));
+    } else if (s.fastSpeedHoldMode && !keyHeld) {
+        std::snprintf(g_fastSpeedStatus, sizeof(g_fastSpeedStatus),
+                      "STANDBY - hold %s for %.2fx",
+                      KeyName(s.fastSpeedKey), static_cast<double>(mult));
     } else if (!wantActive && !wantNoFall) {
         std::snprintf(g_fastSpeedStatus, sizeof(g_fastSpeedStatus),
-                      "ON (1.00x normal) - %s toggles", KeyName(s.fastSpeedKey));
+                      "ON (1.00x normal) - %s %s", KeyName(s.fastSpeedKey),
+                      s.fastSpeedHoldMode ? "holds" : "toggles");
     } else if (!wantActive && wantNoFall) {
         std::snprintf(g_fastSpeedStatus, sizeof(g_fastSpeedStatus),
                       "ON (1.00x) | NO-FALL ACTIVE (%u clamps)", g_fastSpeedNoFallClamps);
@@ -2510,12 +2709,17 @@ void UpdateTelekill(const Camera& cam, const EntityList& entities,
     // Strict subscription-plan enforcement: Standard users can NEVER run Telekill.
     if (!aegis_guard::IsVipPlan()) {
         s.telekillEnabled = false;
+        g_telekill.toggled = false;
+        g_telekill.keyPrev = false;
         if (g_telekill.wasActive || g_telekill.firing || g_telekill.active)
             ResetTelekill(false, nowMs);
         return;
     }
 
     if (s.telekillEnabled && g_writeOk) {
+        // Ensure physics hook is installed so trackedChar fallback is always ready
+        // even when CPython MoveUnit resolution fails or hasn't bound yet.
+        EnsureFastDropHookInstalled();
         if (!g_tkBind.bound || nowMs - g_tkBind.lastResolveMs >= 500) {
             g_tkBind.Refresh(nowMs, entities, s.localPlayerId);
         } else if (g_tkBind.moveDictVa && !g_tkBind.fromHookFallback) {
@@ -2527,10 +2731,24 @@ void UpdateTelekill(const Camera& cam, const EntityList& entities,
             }
         }
     } else if (g_menuOpen && nl::g_state.tab == 10 && nowMs - g_tkBind.lastResolveMs >= 250) {
+        EnsureFastDropHookInstalled();
         g_tkBind.Refresh(nowMs, entities, s.localPlayerId);
     }
 
-    const bool keyHeld = (s.telekillKey != 0) && IsBindKeyDown(s.telekillKey);
+    const bool keyPhysDown = !g_bindArmed && (s.telekillKey != 0) && IsBindKeyDown(s.telekillKey);
+    const bool keyEdge = keyPhysDown && !g_telekill.keyPrev;
+    g_telekill.keyPrev = keyPhysDown;
+    if (!s.telekillEnabled || g_menuOpen) {
+        if (!s.telekillEnabled)
+            g_telekill.toggled = false;
+    } else if (!s.telekillHoldMode) {
+        if (keyEdge)
+            g_telekill.toggled = !g_telekill.toggled;
+    } else {
+        g_telekill.toggled = false;
+    }
+    const bool keyHeld = s.telekillHoldMode ? keyPhysDown : g_telekill.toggled;
+
     const uint32_t highlightedId =
         (s.aimbot && g_aimPreviewValid && g_aimPreviewId != 0) ? g_aimPreviewId : 0;
     const bool aimKeyActive = s.telekillUseAimbot && s.aimbot && (g_aimHeld == 1);
@@ -2548,14 +2766,22 @@ void UpdateTelekill(const Camera& cam, const EntityList& entities,
            (g_telekill.aimDriven && g_telekill.lockedId != 0 &&
             (s.aimKey != 0 || (nowMs - g_telekill.lastTpMs <= 1500))))));
     const bool standaloneTriggered = !s.telekillUseAimbot && keyHeld;
-    const bool poseOk = IsSpeedMovePose(g_tkBind.currentPose);
-    const bool canRun = s.enabled && s.telekillEnabled && g_writeOk &&
-                        cam.valid && !g_menuOpen && g_tkBind.bound && poseOk &&
+
+    const Entity* localSelf = nullptr;
+    for (const auto& e : entities.items) {
+        if (e.id == s.localPlayerId) { localSelf = &e; break; }
+    }
+    const bool localCanTp = !localSelf ||
+        (!localSelf->inPlane && !localSelf->parachuting && !localSelf->riding &&
+         !localSelf->dictInVehicle && !localSelf->isDead && !localSelf->isDowned);
+
+    const bool canRun = s.telekillEnabled && g_writeOk &&
+                        cam.valid && !g_menuOpen && g_tkBind.bound && localCanTp &&
                         (standaloneTriggered || aimTriggered);
 
     if (!canRun) {
         if (g_telekill.wasActive || g_telekill.firing)
-            ResetTelekill(s.telekillReturn && s.enabled && !g_menuOpen, nowMs);
+            ResetTelekill(s.telekillReturn && !g_menuOpen, nowMs);
         return;
     }
 
@@ -2640,6 +2866,8 @@ void UpdateTelekill(const Camera& cam, const EntityList& entities,
             if (!target && !s.telekillAutoChain && g_telekill.hasTeleported && keyHeld) {
                 g_telekill.lockedId = 0;
                 g_telekill.killLatched = true;
+                if (!s.telekillHoldMode)
+                    g_telekill.toggled = false;
                 g_telekill.active = false;
                 g_telekill.targetName.clear();
                 g_telekill.targetDistM = 0.0f;
@@ -2668,7 +2896,7 @@ void UpdateTelekill(const Camera& cam, const EntityList& entities,
     } else {
         if (g_telekill.lockedId != 0) {
             for (const auto& e : entities.items) {
-                if (e.id == g_telekill.lockedId && isValidTkTarget(e)) {
+                if (e.id == g_telekill.lockedId && isValidTkTarget(e, false)) {
                     target = &e;
                     break;
                 }
@@ -2676,6 +2904,8 @@ void UpdateTelekill(const Camera& cam, const EntityList& entities,
             if (!target && !s.telekillAutoChain && g_telekill.hasTeleported) {
                 g_telekill.lockedId = 0;
                 g_telekill.killLatched = true;
+                if (!s.telekillHoldMode)
+                    g_telekill.toggled = false;
                 g_telekill.active = false;
                 g_telekill.targetName.clear();
                 g_telekill.targetDistM = 0.0f;
@@ -2882,9 +3112,11 @@ void ExecuteGameFrame(Overlay& ov, Settings& settings, Camera& live,
     }
 
     const bool standaloneTkHeld =
-        aegis_guard::IsVipPlan() && settings.enabled && settings.telekillEnabled &&
-        !settings.telekillUseAimbot && settings.telekillKey != 0 &&
-        IsBindKeyDown(settings.telekillKey);
+        aegis_guard::IsVipPlan() && settings.telekillEnabled &&
+        !settings.telekillUseAimbot &&
+        (settings.telekillHoldMode
+            ? (settings.telekillKey != 0 && IsBindKeyDown(settings.telekillKey))
+            : g_telekill.toggled);
 
     UpdateSilentAim(live, entities, settings);
     if (!standaloneTkHeld)

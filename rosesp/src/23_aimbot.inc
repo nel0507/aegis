@@ -1211,6 +1211,8 @@ struct TelekillController {
     bool killLatched = false;
     bool firing = false;
     bool hasSavedOrigin = false;
+    bool toggled = false;
+    bool keyPrev = false;
     float savedOrigin[3]{};
     uint32_t lockedId = 0;
     std::string targetName;

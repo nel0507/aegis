@@ -467,24 +467,38 @@ void UpdateSilentAim(const Camera& cam, const EntityList& entities, const Settin
     const bool hasSilentBind = (s.silentAimKey != 0);
     const int silentVk = hasSilentBind ? s.silentAimKey : VK_LBUTTON;
     const bool lmbDown = (GetAsyncKeyState(silentVk) & 0x8000) != 0;
-    const bool lmbEdge = lmbDown && !g_silentHook.prevLmb;
-    g_silentHook.prevLmb = lmbDown;
+    const bool lmbEdge = lmbDown && !g_silentKeyPrev;
+    g_silentKeyPrev = lmbDown;
+
+    if (s.silentAimActivation == 1 && hasSilentBind) {
+        if (lmbEdge)
+            g_silentToggled = !g_silentToggled;
+    } else if (s.silentAimActivation != 1) {
+        g_silentToggled = false;
+    }
+
+    const bool triggerActive =
+        (s.silentAimActivation == 2) ||
+        (s.silentAimActivation == 1 ? (!hasSilentBind || g_silentToggled)
+                                    : (!hasSilentBind || lmbDown || !s.silentAimLmbOnly));
 
     const ULONGLONG nowMs = GetTickCount64();
     const bool s2wTicked = (g_silentS2wCalls != g_silentHook.lastS2wCalls);
     g_silentHook.lastS2wCalls = g_silentS2wCalls;
 
     const int chance = (std::max)(10, (std::min)(100, s.silentAimHitChance));
+    const bool fireTrigger = (s.silentAimActivation == 0 && hasSilentBind) ? lmbDown
+                                                                           : ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0);
+    const bool fireEdge = (s.silentAimActivation == 0 && hasSilentBind) ? lmbEdge : fireTrigger;
     if (chance >= 100) {
         g_silentHook.shotRollPass = true;
-    } else if (lmbEdge || (lmbDown && (s2wTicked || (nowMs - g_silentHook.lastRollMs >= 100)))) {
+    } else if (fireEdge || (fireTrigger && (s2wTicked || (nowMs - g_silentHook.lastRollMs >= 100)))) {
         g_silentHook.lastRollMs = nowMs;
         g_silentHook.shotRollPass =
             (SilentNextRand(g_silentHook.rngState) % 100u) < static_cast<uint32_t>(chance);
     }
 
-    const bool requireSilentKey = s.silentAimLmbOnly && hasSilentBind;
-    const bool wantArmed = found && (!requireSilentKey || lmbDown) && g_silentHook.shotRollPass;
+    const bool wantArmed = found && triggerActive && g_silentHook.shotRollPass;
     g_silentArmed = wantArmed;
 
     if (wantArmed != g_silentHook.prevArmed) {

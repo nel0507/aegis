@@ -81,8 +81,10 @@ void RenderFrame(Overlay& ov, Settings& settings, const Camera& cam,
     }
 
     // All enemy/world/HUD/radar visual overlays are strictly gated behind the
-    // master Enable ESP toggle. Aimbot alone draws zero markers on enemies.
-    if (settings.enabled) {
+    // master Enable ESP toggle (and Hold hotkey when espHoldMode is selected).
+    const bool espRenderOn =
+        settings.enabled && (!settings.espHoldMode || settings.espToggleKey == 0 || g_espHoldDown);
+    if (espRenderOn) {
 
     // Where the local player is, if the list still carries him. Everything
     // inside the mount radius of that point is either him or the vehicle he is
@@ -217,7 +219,7 @@ void RenderFrame(Overlay& ov, Settings& settings, const Camera& cam,
                 continue;
         }
 
-        if (!settings.enabled)
+        if (!espRenderOn)
             continue;
 
         const bool isEnemyChar = character && !vehicle && !isLocal && !e.friendly && !e.isTeammate;
@@ -479,12 +481,16 @@ void RenderFrame(Overlay& ov, Settings& settings, const Camera& cam,
 
         const ImU32 colour = ScaleColLuma(baseCol, aimingAtMe ? 1.0f : fade);
 
-        // 1. Skeleton (uses live streamed rig when available, seamlessly falling
-        // back to a stance/gait 3D skeleton when NeoX culls distant bone LODs).
+        // 1. Skeleton (uses live streamed rig when available; falls back to a
+        // stance/gait 3D skeleton only for un-streamed ON-FOOT characters, never
+        // for vehicles or seated synthetic placeholders).
         LiveSkeletonPose fallbackSkelPose;
         bool haveFallbackSkel = false;
-        if (settings.drawSkeleton && allowSkelDist && (character || g_characterCount == 0) &&
-            !vehicle && !e.isProp) {
+        const bool canDrawSkeleton =
+            settings.drawSkeleton && allowSkelDist && (character || g_characterCount == 0) &&
+            !vehicle && !e.isVehicle && !e.isProp && !e.synthetic &&
+            (!e.riding || (e.hasPose && e.poseFromRig));
+        if (canDrawSkeleton) {
             ImU32 boneBase = skelCol;
             if (isLocal)
                 boneBase = localCol;
@@ -821,18 +827,19 @@ void RenderFrame(Overlay& ov, Settings& settings, const Camera& cam,
     // drawn only while the toggle is on. It is a readout, not an assist: this
     // engine gives the client no writable descent, gravity or move-speed field,
     // so there is nothing here that could honestly change how fast you land.
-    if (settings.fastDropMeter && haveLocalAt) {
-        const char* phase = localAirPhase == 1 ? "DROP PLANE"
-                          : localAirPhase == 2 ? "FALLING"
-                          : localAirPhase == 3 ? "GLIDING"
+    if (FeatureAllowed(kFeatFastDrop) && settings.fastDropMeter && haveLocalAt) {
+        const int effHudPhase = EffectiveFastDropAirPhase(localAirPhase);
+        const char* phase = effHudPhase == 1 ? "DROP PLANE"
+                          : effHudPhase == 2 ? "FALLING"
+                          : effHudPhase == 3 ? "GLIDING"
                           : "ON GROUND";
-        const ImU32 accent = localAirPhase == 0 ? IM_COL32(140, 148, 145, 255)
-                           : localAirPhase == 1 ? IM_COL32(120, 180, 255, 255)
-                           : localAirPhase == 2 ? IM_COL32(255, 168, 52, 255)
+        const ImU32 accent = effHudPhase == 0 ? IM_COL32(140, 148, 145, 255)
+                           : effHudPhase == 1 ? IM_COL32(120, 180, 255, 255)
+                           : effHudPhase == 2 ? IM_COL32(255, 168, 52, 255)
                            : IM_COL32(95, 200, 255, 255);
 
         char fd[96]{};
-        if (localAirPhase == 0)
+        if (effHudPhase == 0)
             std::snprintf(fd, sizeof(fd), "FAST DROP   %s", phase);
         else
             std::snprintf(fd, sizeof(fd), "FAST DROP   %s   %.1f m/s",
@@ -957,7 +964,7 @@ void RenderFrame(Overlay& ov, Settings& settings, const Camera& cam,
 
         ImGui::PushStyleVar(ImGuiStyleVar_Alpha, (std::max)(0.12f, openEase));
         ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
-        ImGui::SetNextWindowSize(ImVec2(860.0f, 590.0f), ImGuiCond_Always);
+        ImGui::SetNextWindowSize(ImVec2(860.0f, 614.0f), ImGuiCond_Always);
         ImGui::Begin("AEGIS ESP", &g_menuOpen,
                      ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoBackground);
         {
@@ -1210,11 +1217,11 @@ void RenderFrame(Overlay& ov, Settings& settings, const Camera& cam,
                 std::snprintf(hintBuf, sizeof(hintBuf), "%s", KeyName(settings.menuKey));
                 const ImVec2 hsz = ImGui::CalcTextSize(hintBuf);
                 const float pillW = hsz.x + 16.0f;
-                const ImVec2 pMin(pos.x + size.x - 52.0f - pillW, pos.y + 18.0f);
-                const ImVec2 pMax(pMin.x + pillW, pos.y + 44.0f);
+                const ImVec2 pMin(pos.x + size.x - 52.0f - pillW, pos.y + 17.0f);
+                const ImVec2 pMax(pMin.x + pillW, pos.y + 45.0f);
                 wdl->AddRectFilled(pMin, pMax, nl::g_state.frame_inactive.to_u32(), 6.0f);
                 wdl->AddRect(pMin, pMax, nl::g_state.border.to_u32(), 6.0f);
-                wdl->AddText(ImVec2(pMin.x + 8.0f, pMin.y + (26.0f - hsz.y) * 0.5f),
+                wdl->AddText(ImVec2(pMin.x + 8.0f, pMin.y + (28.0f - hsz.y) * 0.5f),
                              nl::g_state.text_disabled.to_u32(0.90f), hintBuf);
             }
             ImGui::SetCursorPos(ImVec2(size.x - 44.0f, 17.0f));
@@ -1227,7 +1234,7 @@ void RenderFrame(Overlay& ov, Settings& settings, const Camera& cam,
 
             const float slideOffset = (1.0f - tabEase) * 12.0f + (1.0f - openEase) * 10.0f;
             ImGui::SetCursorPos(ImVec2(210.0f, 76.0f + slideOffset));
-            ImGui::BeginChild("##nl_childs", ImVec2(size.x - 226.0f, size.y - 92.0f),
+            ImGui::BeginChild("##nl_childs", ImVec2(size.x - 226.0f, size.y - 116.0f),
                               ImGuiChildFlags_None, ImGuiWindowFlags_NoScrollbar);
             {
                 const float colW =
@@ -1253,21 +1260,6 @@ void RenderFrame(Overlay& ov, Settings& settings, const Camera& cam,
                             SaveConfig(settings);
                         }
 
-                        const bool aimTogBindArmed = (g_bindArmed && g_bindTarget == 6);
-                        const int aimTogKbAction = nl::KeyBindRow("Toggle hotkey",
-                                                                  KeyName(settings.aimToggleKey),
-                                                                  aimTogBindArmed, true);
-                        if (aimTogKbAction == 1) {
-                            if (aimTogBindArmed) g_bindArmed = false;
-                            else                 ArmKeyBind(6);
-                        } else if (aimTogKbAction == 2) {
-                            if (aimTogBindArmed) g_bindArmed = false;
-                            settings.aimToggleKey = 0;
-                            SaveConfig(settings);
-                        }
-                        if (aimTogBindArmed)
-                            ImGui::TextDisabled("esc cancels");
-
                         nl::Separator();
                         ImGui::BeginDisabled(!settings.aimbot);
 
@@ -1286,11 +1278,21 @@ void RenderFrame(Overlay& ov, Settings& settings, const Camera& cam,
                         if (aimBindArmed)
                             ImGui::TextDisabled("esc cancels");
 
-                        if (nl::Checkbox("Also aim on Left Click", &settings.aimAlsoLmb))
-                            SaveConfig(settings);
+                        if (settings.aimKey != 0) {
+                            const char* actModes[] = { "Hold", "Toggle" };
+                            if (nl::Combo("Activation mode", &settings.aimActivation, actModes, 2)) {
+                                g_aimToggled = false;
+                                g_aimKeyPrev = false;
+                                SaveConfig(settings);
+                            }
+                        }
 
-                        const char* actModes[] = { "Hold", "Toggle" };
-                        nl::Combo("Activation mode", &settings.aimActivation, actModes, 2);
+                        if (settings.aimKey != VK_LBUTTON) {
+                            if (nl::Checkbox("Also aim on Left Click", &settings.aimAlsoLmb))
+                                SaveConfig(settings);
+                        } else {
+                            settings.aimAlsoLmb = false;
+                        }
 
                         nl::Separator();
                         nl::SectionHeader("Target Selection");
@@ -1372,41 +1374,34 @@ void RenderFrame(Overlay& ov, Settings& settings, const Camera& cam,
                             SaveConfig(settings);
                         }
 
-                        const bool silTogBindArmed = (g_bindArmed && g_bindTarget == 7);
-                        const int silTogKbAction = nl::KeyBindRow("Toggle hotkey",
-                                                                  KeyName(settings.silentToggleKey),
-                                                                  silTogBindArmed, true);
-                        if (silTogKbAction == 1) {
-                            if (silTogBindArmed) g_bindArmed = false;
-                            else                 ArmKeyBind(7);
-                        } else if (silTogKbAction == 2) {
-                            if (silTogBindArmed) g_bindArmed = false;
-                            settings.silentToggleKey = 0;
-                            SaveConfig(settings);
-                        }
-                        if (silTogBindArmed)
-                            ImGui::TextDisabled("esc cancels");
-
                         nl::Separator();
                         ImGui::BeginDisabled(!settings.silentAim);
 
                         nl::SectionHeader("Activation & Hitbox");
-                        const bool silKeyBindArmed = (g_bindArmed && g_bindTarget == 1);
-                        const int silKbAction = nl::KeyBindRow("Silent key",
-                                                               KeyName(settings.silentAimKey),
-                                                               silKeyBindArmed, true);
-                        if (silKbAction == 1) {
-                            if (silKeyBindArmed) g_bindArmed = false;
-                            else                 ArmKeyBind(1);
-                        } else if (silKbAction == 2) {
-                            if (silKeyBindArmed) g_bindArmed = false;
-                            settings.silentAimKey = 0;
+                        const char* sActModes[] = { "Hold", "Toggle", "Always On" };
+                        if (nl::Combo("Activation mode", &settings.silentAimActivation, sActModes, 3)) {
+                            settings.silentAimLmbOnly = (settings.silentAimActivation != 2);
+                            g_silentToggled = false;
+                            g_silentKeyPrev = false;
                             SaveConfig(settings);
                         }
-                        if (silKeyBindArmed)
-                            ImGui::TextDisabled("esc cancels");
 
-                        nl::Checkbox("Hold key to activate", &settings.silentAimLmbOnly);
+                        if (settings.silentAimActivation != 2) {
+                            const bool silKeyBindArmed = (g_bindArmed && g_bindTarget == 1);
+                            const int silKbAction = nl::KeyBindRow("Silent key",
+                                                                   KeyName(settings.silentAimKey),
+                                                                   silKeyBindArmed, true);
+                            if (silKbAction == 1) {
+                                if (silKeyBindArmed) g_bindArmed = false;
+                                else                 ArmKeyBind(1);
+                            } else if (silKbAction == 2) {
+                                if (silKeyBindArmed) g_bindArmed = false;
+                                settings.silentAimKey = 0;
+                                SaveConfig(settings);
+                            }
+                            if (silKeyBindArmed)
+                                ImGui::TextDisabled("esc cancels");
+                        }
 
                         const char* sBoneNames[] = { "Crown", "Head", "Neck", "Chest", "Pelvis" };
                         nl::Combo("Target bone", &settings.silentAimBone, sBoneNames, 5);
@@ -1511,8 +1506,18 @@ void RenderFrame(Overlay& ov, Settings& settings, const Camera& cam,
                         }
 
                         {
+                            const char* tkActNames[] = { "Hold", "Toggle" };
+                            int tkAct = settings.telekillHoldMode ? 0 : 1;
+                            if (nl::Combo("Activation", &tkAct, tkActNames, 2)) {
+                                settings.telekillHoldMode = (tkAct == 0);
+                                g_telekill.toggled = false;
+                                g_telekill.keyPrev = false;
+                                SaveConfig(settings);
+                            }
+                        }
+                        {
                             const bool tkBindArmed = (g_bindArmed && g_bindTarget == 12);
-                            const int tkKbAction = nl::KeyBindRow("Hold key",
+                            const int tkKbAction = nl::KeyBindRow("Telekill key",
                                                                   KeyName(settings.telekillKey),
                                                                   tkBindArmed, true);
                             if (tkKbAction == 1) {
@@ -1521,6 +1526,7 @@ void RenderFrame(Overlay& ov, Settings& settings, const Camera& cam,
                             } else if (tkKbAction == 2) {
                                 if (tkBindArmed) g_bindArmed = false;
                                 settings.telekillKey = 0;
+                                g_telekill.toggled = false;
                                 SaveConfig(settings);
                             }
                             if (tkBindArmed)
@@ -1571,8 +1577,10 @@ void RenderFrame(Overlay& ov, Settings& settings, const Camera& cam,
                             ImGui::PushStyleColor(ImGuiCol_Text, dimCol);
                             ImGui::TextWrapped(
                                 settings.telekillUseAimbot
-                                    ? "Teleports strictly to the highlighted aimbot target (via Aim key or Hold key)."
-                                    : "Hold key to teleport to the prioritized enemy with frame-gated 360 snap and post-TP fall guard.");
+                                    ? "Teleports strictly to the highlighted aimbot target (via Aim key or Telekill key)."
+                                    : (settings.telekillHoldMode
+                                        ? "Hold Telekill key to teleport to the prioritized enemy with 360 snap and fall guard."
+                                        : "Press Telekill key to toggle teleporting to the prioritized enemy with 360 snap and fall guard."));
                             ImGui::PopStyleColor();
                         }
                     }
@@ -1657,7 +1665,7 @@ void RenderFrame(Overlay& ov, Settings& settings, const Camera& cam,
 
                         {
                             const bool espBindArmed = (g_bindArmed && g_bindTarget == 9);
-                            const int espKbAction = nl::KeyBindRow("Toggle hotkey",
+                            const int espKbAction = nl::KeyBindRow("ESP hotkey",
                                                                    KeyName(settings.espToggleKey),
                                                                    espBindArmed, true);
                             if (espKbAction == 1) {
@@ -1665,12 +1673,18 @@ void RenderFrame(Overlay& ov, Settings& settings, const Camera& cam,
                                 else              ArmKeyBind(9);
                             } else if (espKbAction == 2) {
                                 if (espBindArmed) g_bindArmed = false;
-                                settings.espToggleKey = VK_F1;
+                                settings.espToggleKey = 0;
                                 g_espToggleKeyHeld = true;
                                 SaveConfig(settings);
                             }
                             if (espBindArmed)
                                 ImGui::TextDisabled("esc cancels");
+                            const char* espActNames[] = { "Toggle", "Hold" };
+                            int espAct = settings.espHoldMode ? 1 : 0;
+                            if (nl::Combo("Activation##esp", &espAct, espActNames, 2)) {
+                                settings.espHoldMode = (espAct == 1);
+                                SaveConfig(settings);
+                            }
                         }
 
                         nl::Separator();
@@ -1923,7 +1937,8 @@ void RenderFrame(Overlay& ov, Settings& settings, const Camera& cam,
                         DisarmFastDropHook(settings);
                         FastDropReleaseInputs("plan lock");
                         g_fastDropActive = false;
-                        nl::GroupBox(NL_ICON_SHIELD_ALT " VIP Feature Locked", ImVec2(colW * 2.0f + ImGui::GetStyle().ItemSpacing.x, colH));
+                        nl::GroupBox(NL_ICON_SHIELD_ALT " VIP Feature Locked",
+                                     ImVec2(colW * 2.0f + ImGui::GetStyle().ItemSpacing.x, colH));
                         {
                             ImGui::Spacing();
                             ImGui::TextColored(ImVec4(0.99f, 0.84f, 0.34f, 1.0f),
@@ -1931,9 +1946,11 @@ void RenderFrame(Overlay& ov, Settings& settings, const Camera& cam,
                             ImGui::Spacing();
                             nl::Separator();
                             ImGui::Spacing();
-                            ImGui::TextDisabled(
-                                "Upgrade the account license to VIP to unlock it. A config carrying "
-                                "fast_drop settings is cleared the next time the licence is checked.");
+                            ImGui::PushStyleColor(ImGuiCol_Text, nl::g_state.text_disabled.to_vec4());
+                            ImGui::TextWrapped(
+                                "Upgrade the account license to VIP to unlock Fast Drop (freefall & canopy boost). "
+                                "A config carrying fast_drop settings is cleared when the license is checked.");
+                            ImGui::PopStyleColor();
                         }
                         nl::EndGroupBox();
                         break;
@@ -1949,18 +1966,22 @@ void RenderFrame(Overlay& ov, Settings& settings, const Camera& cam,
                             }
                             SaveConfig(settings);
                         }
+
+                        nl::Separator();
+                        nl::SectionHeader("Activation");
                         {
                             const char* fdActNames[] = { "Toggle", "Hold" };
                             int fdAct = settings.fastDropHoldMode ? 1 : 0;
-                            if (nl::Combo("Activation", &fdAct, fdActNames, 2)) {
+                            if (nl::Combo("Activation##fd", &fdAct, fdActNames, 2)) {
                                 settings.fastDropHoldMode = (fdAct == 1);
+                                g_fastDropKeyHeld = false;
                                 SaveConfig(settings);
                             }
                         }
                         {
                             const bool dropBindArmed = (g_bindArmed && g_bindTarget == 10);
                             const int dropKbAction = nl::KeyBindRow(
-                                settings.fastDropHoldMode ? "Hold key" : "Toggle key",
+                                "Drop key",
                                 KeyName(settings.fastDropKey),
                                 dropBindArmed, true);
                             if (dropKbAction == 1) {
@@ -1968,23 +1989,45 @@ void RenderFrame(Overlay& ov, Settings& settings, const Camera& cam,
                                 else               ArmKeyBind(10);
                             } else if (dropKbAction == 2) {
                                 if (dropBindArmed) g_bindArmed = false;
-                                settings.fastDropKey = VK_F7;
+                                settings.fastDropKey = 0;
                                 g_fastDropKeyHeld = true;
                                 SaveConfig(settings);
                             }
                             if (dropBindArmed)
-                                ImGui::TextDisabled("esc cancels");
+                                ImGui::TextDisabled("Press any key (ESC to cancel)");
                         }
 
                         nl::Separator();
+                        nl::SectionHeader("Drop Tuning");
                         ImGui::BeginDisabled(!settings.fastDropArmed);
                         {
                             if (nl::SliderFloat("Drop speed", &settings.fastDropSpeedMult,
                                                 1.0f, 6.0f, "%.1fx"))
                                 SaveConfig(settings);
+
+                            {
+                                constexpr float kSpeedPresets[4] = { 1.5f, 2.5f, 4.0f, 6.0f };
+                                constexpr const char* kSpeedLabels[4] = {
+                                    "1.5x##fdp", "2.5x##fdp", "4.0x##fdp", "6.0x##fdp"
+                                };
+                                const float innerW = ImGui::GetContentRegionAvail().x;
+                                const float btnGap = 6.0f;
+                                const float btnW = (innerW - btnGap * 3.0f) * 0.25f;
+                                for (int pi = 0; pi < 4; ++pi) {
+                                    const bool activePreset =
+                                        std::fabs(settings.fastDropSpeedMult - kSpeedPresets[pi]) < 0.05f;
+                                    if (nl::Button(kSpeedLabels[pi], ImVec2(btnW, 24.0f), activePreset)) {
+                                        settings.fastDropSpeedMult = kSpeedPresets[pi];
+                                        SaveConfig(settings);
+                                    }
+                                    if (pi < 3)
+                                        ImGui::SameLine(0.0f, btnGap);
+                                }
+                            }
+
                             if (nl::Checkbox("Boost under canopy", &settings.fastDropCanopy))
                                 SaveConfig(settings);
-                            if (nl::Checkbox("Dive input assist (mouse + W)", &settings.fastDropDiveAssist)) {
+                            if (nl::Checkbox("Dive input assist", &settings.fastDropDiveAssist)) {
                                 if (!settings.fastDropDiveAssist)
                                     FastDropReleaseInputs("assist off");
                                 SaveConfig(settings);
@@ -2007,11 +2050,16 @@ void RenderFrame(Overlay& ov, Settings& settings, const Camera& cam,
                     {
                         nl::SectionHeader("Airborne Indicators");
                         ImGui::BeginDisabled(!settings.enabled);
-                        nl::Checkbox("Parachute & glider tags", &settings.airTags);
-                        nl::Checkbox("Fast Drop HUD meter", &settings.fastDropMeter);
+                        if (nl::Checkbox("Parachute & glider tags", &settings.airTags))
+                            SaveConfig(settings);
+                        if (nl::Checkbox("Fast Drop HUD meter", &settings.fastDropMeter))
+                            SaveConfig(settings);
                         ImGui::EndDisabled();
-                        if (!settings.enabled)
-                            ImGui::TextDisabled("Requires Enable Player ESP");
+                        if (!settings.enabled) {
+                            ImGui::PushStyleColor(ImGuiCol_Text, nl::g_state.text_disabled.to_vec4());
+                            ImGui::TextWrapped("Requires Enable Player ESP in Visuals.");
+                            ImGui::PopStyleColor();
+                        }
 
                         nl::Separator();
                         nl::SectionHeader("Live Flight Status");
@@ -2021,7 +2069,7 @@ void RenderFrame(Overlay& ov, Settings& settings, const Camera& cam,
                         for (const auto& e : entities.items) {
                             if (e.id != settings.localPlayerId)
                                 continue;
-                            phase = e.airPhase;
+                            phase = EffectiveFastDropAirPhase(e.airPhase);
                             rate = e.fallRate;
                             haveSelf = true;
                             break;
@@ -2031,9 +2079,52 @@ void RenderFrame(Overlay& ov, Settings& settings, const Camera& cam,
                             : phase == 2 ? "Freefall"
                             : phase == 3 ? "Under canopy"
                                          : "On the ground";
-                        ImGui::Text("Phase:    %s", phaseName);
-                        ImGui::Text("Descent:  %.1f m/s", static_cast<double>(rate * 0.1f));
-                        ImGui::TextDisabled("%s", g_fastDropStatus);
+
+                        ImGui::Text("Status:");
+                        ImGui::SameLine(105.0f);
+                        ImGui::TextColored(
+                            !settings.fastDropArmed ? nl::g_state.text_disabled.to_vec4()
+                            : g_fastDropActive      ? ImVec4(0.25f, 0.90f, 0.52f, 1.0f)
+                                                    : ImVec4(0.98f, 0.72f, 0.30f, 1.0f),
+                            "%s",
+                            settings.fastDropArmed
+                                ? (g_fastDropActive ? "ACTIVE"
+                                                    : (settings.fastDropHoldMode ? "STANDBY (Hold)" : "STANDBY"))
+                                : "OFF");
+
+                        ImGui::Text("Phase:");
+                        ImGui::SameLine(105.0f);
+                        ImGui::Text("%s", phaseName);
+
+                        ImGui::Text("Descent:");
+                        ImGui::SameLine(105.0f);
+                        if (g_fastDropPeakRate > 0.1f)
+                            ImGui::Text("%.1f m/s (peak %.1f)",
+                                        static_cast<double>(rate * 0.1f),
+                                        static_cast<double>(g_fastDropPeakRate));
+                        else
+                            ImGui::Text("%.1f m/s", static_cast<double>(rate * 0.1f));
+
+                        ImGui::Text("Multiplier:");
+                        ImGui::SameLine(105.0f);
+                        ImGui::Text("%.1fx", static_cast<double>(settings.fastDropSpeedMult));
+
+                        ImGui::Text("Canopy:");
+                        ImGui::SameLine(105.0f);
+                        ImGui::TextColored(
+                            settings.fastDropCanopy ? ImVec4(0.25f, 0.90f, 0.52f, 1.0f)
+                                                    : nl::g_state.text_disabled.to_vec4(),
+                            "%s", settings.fastDropCanopy ? "BOOSTED" : "NORMAL");
+
+                        ImGui::Text("Hotkey:");
+                        ImGui::SameLine(105.0f);
+                        ImGui::Text("%s (%s)", KeyName(settings.fastDropKey),
+                                    settings.fastDropHoldMode ? "Hold" : "Toggle");
+
+                        nl::Separator();
+                        ImGui::PushStyleColor(ImGuiCol_Text, nl::g_state.text_disabled.to_vec4());
+                        ImGui::TextWrapped("%s", g_fastDropStatus);
+                        ImGui::PopStyleColor();
                     }
                     nl::EndGroupBox();
                     break;
@@ -2051,6 +2142,14 @@ void RenderFrame(Overlay& ov, Settings& settings, const Camera& cam,
                             SaveConfig(settings);
                         }
                         {
+                            const char* spdActNames[] = { "Toggle", "Hold" };
+                            int spdAct = settings.fastSpeedHoldMode ? 1 : 0;
+                            if (nl::Combo("Activation##spd", &spdAct, spdActNames, 2)) {
+                                settings.fastSpeedHoldMode = (spdAct == 1);
+                                SaveConfig(settings);
+                            }
+                        }
+                        {
                             const bool spdBindArmed = (g_bindArmed && g_bindTarget == 11);
                             const int spdKbAction = nl::KeyBindRow(
                                 "Speed key",
@@ -2061,7 +2160,7 @@ void RenderFrame(Overlay& ov, Settings& settings, const Camera& cam,
                                 else              ArmKeyBind(11);
                             } else if (spdKbAction == 2) {
                                 if (spdBindArmed) g_bindArmed = false;
-                                settings.fastSpeedKey = VK_F10;
+                                settings.fastSpeedKey = 0;
                                 g_fastSpeedKeyHeld = true;
                                 SaveConfig(settings);
                             }
@@ -2094,7 +2193,10 @@ void RenderFrame(Overlay& ov, Settings& settings, const Camera& cam,
                             : g_fastSpeedActive        ? ImVec4(0.25f, 0.90f, 0.52f, 1.0f)
                                                        : ImVec4(0.98f, 0.72f, 0.30f, 1.0f),
                             "%s",
-                            settings.fastSpeedEnabled ? (g_fastSpeedActive ? "ACTIVE" : "STANDBY") : "OFF");
+                            settings.fastSpeedEnabled
+                                ? (g_fastSpeedActive ? "ACTIVE"
+                                                     : (settings.fastSpeedHoldMode ? "STANDBY (Hold)" : "STANDBY"))
+                                : "OFF");
 
                         ImGui::Text("Multiplier:");
                         ImGui::SameLine(105.0f);

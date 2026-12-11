@@ -120,7 +120,7 @@ ApiClient::HttpResponse ApiClient::SendJsonRequest(
     // like Fiddler/Charles/mitmproxy cannot intercept license traffic.
     DWORD lastErr = 0;
     {
-        const std::wstring ua = Utf8ToWide(AEGIS_XOR("AegisLoader/1.6.2"));
+        const std::wstring ua = Utf8ToWide(AEGIS_XOR("AegisLoader/1.6.4"));
         WinHttpHandle hSession(WinHttpOpen(ua.c_str(), WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0));
         if (!hSession.h) {
             lastErr = GetLastError();
@@ -265,7 +265,7 @@ bool ApiClient::DownloadLoaderUpdate(
     bool responseOk = false;
 
     {
-        const std::wstring ua = Utf8ToWide(AEGIS_XOR("AegisLoader/1.6.2"));
+        const std::wstring ua = Utf8ToWide(AEGIS_XOR("AegisLoader/1.6.4"));
         WinHttpHandle s(WinHttpOpen(ua.c_str(), WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0));
         if (s.h) {
             WinHttpSetTimeouts(s.h, 10000, 15000, 20000, 90000);
@@ -921,7 +921,7 @@ bool ApiClient::DownloadRelease(
     bool responseOk = false;
 
     {
-        const std::wstring ua = Utf8ToWide(AEGIS_XOR("AegisLoader/1.6.2"));
+        const std::wstring ua = Utf8ToWide(AEGIS_XOR("AegisLoader/1.6.4"));
         WinHttpHandle s(WinHttpOpen(ua.c_str(), WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0));
         if (s.h) {
             WinHttpSetTimeouts(s.h, 10000, 15000, 20000, 90000);

@@ -47,13 +47,15 @@ struct Settings {
     // Fast Speed: independent horizontal movement multiplier (scales Character
     // walkDirection X/Z uniformly; supports both slow-down <1.0x and boost >1.0x).
     bool  fastSpeedEnabled = false;
+    bool  fastSpeedHoldMode = false;  // false = toggle key, true = hold key
     float fastSpeedMult = 1.50f;      // horizontal speed multiplier (0.25x .. 5.00x)
     bool  fastSpeedNoFall = true;     // clamp downward fall speed while fast speed is active
-    int   fastSpeedKey = VK_F10;      // F10 toggles Fast Speed in game
+    int   fastSpeedKey = VK_F10;      // F10 toggles (or holds) Fast Speed in game
 
     // Telekill (VIP Plan only — reused from Solis Character::syncTransform controller).
     bool  telekillEnabled = false;
-    int   telekillKey = 'T';          // hold key to teleport to enemy
+    bool  telekillHoldMode = true;    // true = hold key, false = toggle key
+    int   telekillKey = 'T';          // key to teleport to enemy
     bool  telekillUseAimbot = false;  // teleport to active aimbot target
     bool  telekillAutoShoot = true;   // auto-turn 360 + auto-fire while on target
     bool  telekillReturn = false;     // return to saved origin on key release
@@ -171,7 +173,8 @@ struct Settings {
     int   menuKey = VK_INSERT;           // toggle/close menu hotkey (default INSERT)
     int   exitKey = VK_END;              // close cheat hotkey (default END)
     int   screenshotKey = VK_F6;         // capture key (game + overlay + menu)
-    int   espToggleKey = VK_F1;          // toggles Enable ESP (was a hardcoded F1 poll)
+    int   espToggleKey = VK_F1;          // toggles (or holds) Enable ESP
+    bool  espHoldMode = false;           // false = toggle key, true = hold key
     bool  screenshotIncludeMenu = true;  // menu is drawn into the capture even when closed
     bool  showWatermark = true;          // top-right Aegis Crimson Obsidian watermark pill
     bool  streamProof = false;           // exclude overlay & menu from screen/stream capture
@@ -185,7 +188,8 @@ struct Settings {
     bool  cameraFovSkipAds = true;       // auto-pause camera FOV override while scoped / ADS
     bool  silentAim = true;              // ray-redirect targeting ON by default
     int   silentAimKey = VK_LBUTTON;     // Left Click activation bind by default
-    int   silentToggleKey = VK_F9;       // F9 toggles Enable Silent Aim master switch
+    int   silentToggleKey = VK_F9;       // legacy INI compatibility
+    int   silentAimActivation = 0;       // 0 = Hold, 1 = Toggle, 2 = Always on
     float silentAimFov = 8.0f;           // angular FOV cone in degrees (8 deg default)
     int   silentAimBone = 0;             // 0 = crown, 1 = head, 2 = neck, 3 = chest, 4 = pelvis
     bool  silentAimLmbOnly = true;       // only redirect rays while silentAimKey is held

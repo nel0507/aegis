@@ -1756,7 +1756,6 @@ void FailSignIn(const std::string& message) {
         g_state.progress = 0.0f;
         g_state.inlineError = message;
     }
-    PushToast(message, 2);
 }
 
 std::string TrimSpaces(const char* raw) {
@@ -2820,7 +2819,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR lpCmdLine, int) {
                 desiredH = kCompactSplashHeight;
             } else if (!preAuth) {
                 desiredW = kCompactWinWidth;
-                const int errExtra = preHasErr ? 52 : 0;
+                const int errExtra = preHasErr ? 62 : 0;
                 desiredH = ((g_authMode == 1) ? kCompactRegisterHeight : kCompactSignInHeight) + errExtra;
             }
             ResizeWindowCentered(hwnd, desiredW, desiredH, curWinW, curWinH);
@@ -4087,18 +4086,23 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR lpCmdLine, int) {
                 ImU32 accent = t.level == 1 ? IM_COL32(16, 185, 129, fgA)
                              : t.level == 2 ? IM_COL32(239, 68, 68, fgA)
                                             : IM_COL32(244, 63, 94, fgA);
-                const ImVec2 ts = ImGui::CalcTextSize(t.message.c_str());
-                float toastW = std::min(W - 28.0f, std::max(220.0f, std::min(500.0f, ts.x + 42.0f)));
                 float toastMargin = isCompactWin ? 14.0f : 20.0f;
-                ImVec2 boxMin(W - toastMargin - toastW + slideOffset, yOff);
+                const float maxToastW = std::min(500.0f, W - toastMargin * 2.0f);
+                const ImVec2 rawTs = ImGui::CalcTextSize(t.message.c_str());
+                float toastW = std::min(maxToastW, std::max(220.0f, rawTs.x + 36.0f));
+                const float textWrapW = std::max(120.0f, toastW - 28.0f);
+                const ImVec2 ts = ImGui::CalcTextSize(t.message.c_str(), nullptr, false, textWrapW);
+                const float toastH = std::max(36.0f, ts.y + 18.0f);
+                ImVec2 boxMin(W - toastMargin - toastW + slideOffset, yOff - (toastH - 36.0f));
                 ImVec2 boxMax(W - toastMargin + slideOffset, yOff + 36.0f);
                 fgDl->AddRectFilled(ImVec2(boxMin.x + 2.0f, boxMin.y + 4.0f), ImVec2(boxMax.x + 2.0f, boxMax.y + 4.0f),
                     IM_COL32(0, 0, 0, static_cast<int>(110.0f * alphaScale)), 9.0f);
                 fgDl->AddRectFilled(boxMin, boxMax, IM_COL32(18, 17, 26, bgA), 9.0f);
                 fgDl->AddRect(boxMin, boxMax, IM_COL32(255, 255, 255, static_cast<int>(30.0f * alphaScale)), 9.0f);
                 fgDl->AddRectFilled(ImVec2(boxMin.x + 6.0f, boxMin.y + 8.0f), ImVec2(boxMin.x + 9.5f, boxMax.y - 8.0f), accent, 2.0f);
-                fgDl->AddText(ImVec2(boxMin.x + 19.0f, boxMin.y + (36.0f - ts.y) * 0.5f - 0.5f), IM_COL32(248, 246, 252, fgA), t.message.c_str());
-                yOff -= 44.0f;
+                fgDl->AddText(nullptr, 0.0f, ImVec2(boxMin.x + 19.0f, boxMin.y + (toastH - ts.y) * 0.5f - 0.5f),
+                    IM_COL32(248, 246, 252, fgA), t.message.c_str(), nullptr, textWrapW);
+                yOff -= (toastH + 8.0f);
             }
             ImGui::PopFont();
         }

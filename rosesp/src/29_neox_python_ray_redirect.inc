@@ -291,8 +291,10 @@ struct SilentX64Emit {
     void movssLoad(uint8_t xmm, uint8_t baseReg, uint32_t disp)  { sseMem(0xF3, 0x10, xmm, baseReg, disp); }
     void movssStore(uint8_t baseReg, uint32_t disp, uint8_t xmm) { sseMem(0xF3, 0x11, xmm, baseReg, disp); }
     void subssMem(uint8_t xmm, uint8_t baseReg, uint32_t disp)   { sseMem(0xF3, 0x5C, xmm, baseReg, disp); }
+    void minssMem(uint8_t xmm, uint8_t baseReg, uint32_t disp)   { sseMem(0xF3, 0x5D, xmm, baseReg, disp); }
     void addssMem(uint8_t xmm, uint8_t baseReg, uint32_t disp)   { sseMem(0xF3, 0x58, xmm, baseReg, disp); }
     void mulssMem(uint8_t xmm, uint8_t baseReg, uint32_t disp)   { sseMem(0xF3, 0x59, xmm, baseReg, disp); }
+    void maxssMem(uint8_t xmm, uint8_t baseReg, uint32_t disp)   { sseMem(0xF3, 0x5F, xmm, baseReg, disp); }
     void comissMem(uint8_t xmm, uint8_t baseReg, uint32_t disp)  { sseMem(0x00, 0x2F, xmm, baseReg, disp); }
 
     void sseReg(uint8_t prefix, uint8_t op2, uint8_t dst, uint8_t src)
@@ -301,6 +303,10 @@ struct SilentX64Emit {
         bytes({ 0x0F, op2, static_cast<uint8_t>(0xC0 | ((dst & 7) << 3) | (src & 7)) });
     }
     void movaps(uint8_t d, uint8_t s) { sseReg(0x00, 0x28, d, s); }
+    void xorps(uint8_t d, uint8_t s)  { sseReg(0x00, 0x57, d, s); }
+    void subss(uint8_t d, uint8_t s)  { sseReg(0xF3, 0x5C, d, s); }
+    void minss(uint8_t d, uint8_t s)  { sseReg(0xF3, 0x5D, d, s); }
+    void maxss(uint8_t d, uint8_t s)  { sseReg(0xF3, 0x5F, d, s); }
     void mulss(uint8_t d, uint8_t s)  { sseReg(0xF3, 0x59, d, s); }
     void addss(uint8_t d, uint8_t s)  { sseReg(0xF3, 0x58, d, s); }
     void divss(uint8_t d, uint8_t s)  { sseReg(0xF3, 0x5E, d, s); }
@@ -597,7 +603,6 @@ struct SilentHookState {
     ULONGLONG   lastVerifyMs = 0;
     uint32_t    rngState = 0x9E3779B9u;
     bool        shotRollPass = true;
-    bool        prevLmb = false;
     ULONGLONG   lastRollMs = 0;
     ULONGLONG   lastDiagMs = 0;
     bool        prevArmed = false;
@@ -1054,11 +1059,13 @@ bool EnsureSilentHookInstalled(bool wantRayHook)
 void DisarmSilentAim(const Settings& s)
 {
     if (!s.silentAim) {
+        g_silentToggled = false;
         UninstallSilentHook();
         return;
     }
     g_silentLockedValid = false;
     g_silentArmed = false;
+    g_silentKeyPrev = false;
     if (g_silentHook.installed && g_silentHook.remotePage) {
         const uint32_t zero = 0u;
         SilentWriteRaw(g_silentHook.remotePage + offsetof(SilentSharedData, armed),

@@ -106,7 +106,14 @@ int PollAimKeyBind()
         return 0;
     }
 
-    for (int vk = 1; vk < 256; ++vk) {
+    for (int vk = 1; vk < 255; ++vk) {
+        // Ignore reserved/IME/synthetic non-physical VK slots that some drivers hold high.
+        if (vk == 0x07 || vk == 0x0A || vk == 0x0B || vk == 0x0E || vk == 0x0F ||
+            (vk >= 0x15 && vk <= 0x1A) || (vk >= 0x1C && vk <= 0x1F) ||
+            (vk >= 0x3A && vk <= 0x40) || vk == 0x5E || (vk >= 0x88 && vk <= 0x8F) ||
+            vk == 0x9F || vk == 0xE7) {
+            continue;
+        }
         const bool down = (GetAsyncKeyState(vk) & 0x8000) != 0;
         if (!down) {
             g_bindDown[vk] = false;

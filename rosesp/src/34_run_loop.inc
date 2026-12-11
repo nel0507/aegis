@@ -2,6 +2,62 @@
 // Run loop
 // ---------------------------------------------------------------------------
 
+void ApplyBoundKey(Settings& settings, int bound)
+{
+    if (bound <= 0)
+        return;
+
+    if (g_bindTarget == 5) {
+        settings.exitKey = bound;
+        g_exitKeyHeld = true;
+        std::printf("exit cheat key bound to %s (0x%02X) [session]\n", KeyName(bound), bound);
+        return;
+    }
+    if (g_bindTarget == 4) {
+        settings.menuKey = bound;
+        g_menuKeyHeld = true;
+        std::printf("menu key bound to %s (0x%02X) [session]\n", KeyName(bound), bound);
+        return;
+    }
+
+    if (g_bindTarget == 3) {
+        settings.friendKey = bound;
+    } else if (g_bindTarget == 1) {
+        settings.silentAimKey = bound;
+        if (settings.silentAimActivation == 2)
+            settings.silentAimActivation = 0;
+        settings.silentAimLmbOnly = true;
+        g_silentToggled = false;
+        g_silentKeyPrev = true;
+    } else if (g_bindTarget == 8) {
+        settings.screenshotKey = bound;
+        g_screenshotKeyHeld = true;
+    } else if (g_bindTarget == 9) {
+        settings.espToggleKey = bound;
+        g_espToggleKeyHeld = true;
+    } else if (g_bindTarget == 10) {
+        if (!FeatureAllowed(kFeatFastDrop))
+            return;
+        settings.fastDropKey = bound;
+        g_fastDropKeyHeld = true;
+    } else if (g_bindTarget == 11) {
+        settings.fastSpeedKey = bound;
+        g_fastSpeedKeyHeld = true;
+    } else if (g_bindTarget == 12) {
+        if (!aegis_guard::IsVipPlan())
+            return;
+        settings.telekillKey = bound;
+        g_telekill.toggled = false;
+        g_telekill.keyPrev = true;
+    } else {
+        settings.aimKey = bound;
+        g_aimToggled = false;
+        g_aimKeyPrev = true;
+    }
+
+    SaveConfig(settings);
+}
+
 int Run(const wchar_t* processName)
 {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
@@ -34,6 +90,22 @@ int Run(const wchar_t* processName)
                 settings.fastSpeedKey);
 
     Overlay ov{};
+    auto cleanupRun = [&](int exitCode) -> int {
+        ResetTelekill(false, 0);
+        ShutdownFastDropHook();
+        ShutdownSilentAim();
+        DestroySurface(ov);
+        if (ov.hwnd) {
+            DestroyWindow(ov.hwnd);
+            ov.hwnd = nullptr;
+        }
+        FastDropReleaseInputs("overlay exit");
+        if (g_proc) {
+            CloseHandle(g_proc);
+            g_proc = nullptr;
+        }
+        return exitCode;
+    };
     bool ovCreated = false;
     auto ensureStandbyOverlay = [&](int& w, int& h) -> bool {
         if (!ovCreated) {
@@ -76,8 +148,14 @@ int Run(const wchar_t* processName)
         const ULONGLONG now = GetTickCount64();
         if (standbyDeadlineMs && now >= standbyDeadlineMs) {
             std::printf("standby window elapsed without a match - exiting\n");
-            return 0;
+            return cleanupRun(0);
         }
+        const bool earlyExitKey = !g_bindArmed && (
+            (settings.exitKey && ((GetAsyncKeyState(settings.exitKey) & 0x8000) != 0)) ||
+            (settings.exitKey == VK_END && ((GetAsyncKeyState(VK_F12) & 0x8000) != 0)));
+        if ((earlyExitKey && !g_exitKeyHeld) || g_requestExit)
+            return cleanupRun(0);
+        g_exitKeyHeld = earlyExitKey || g_bindArmed;
         if (now - lastProbeMs >= 500) {
             lastProbeMs = now;
             if (!privOk) privOk = EnableDebugPrivilege();
@@ -170,109 +248,31 @@ int Run(const wchar_t* processName)
                 std::snprintf(g_attachStatus, sizeof(g_attachStatus), "WAITING FOR GAME");
                 if (everSawGame) {
                     if (!gameGoneSinceMs) gameGoneSinceMs = now;
-                    else if (now - gameGoneSinceMs >= 2500) {
+                    else if (now - gameGoneSinceMs >= 1500) {
                         WriteStatusLog("Game process closed during standby - exiting cleanly");
-                        return 0;
+                        return cleanupRun(0);
                     }
                 }
             }
             if (!g_forceStart) {
                 std::printf("%ls is not running or match not loaded\n", processName);
-                return 1;
+                return cleanupRun(1);
             }
             if (!ovCreated && !ensureStandbyOverlay(standbyW, standbyH)) {
-                return 1;
+                return cleanupRun(1);
             }
         }
 
         if (ovCreated) {
             MSG msg{};
             while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
-                if (msg.message == WM_QUIT) return 0;
+                if (msg.message == WM_QUIT) return cleanupRun(0);
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
             const int bound = PollAimKeyBind();
-            if (bound) {
-                if (g_bindTarget == 7) {
-                    settings.silentToggleKey = bound;
-                    g_silentToggleKeyHeld = true;
-                }
-                else if (g_bindTarget == 6) {
-                    settings.aimToggleKey = bound;
-                    g_aimToggleKeyHeld = true;
-                }
-                else if (g_bindTarget == 5) { settings.exitKey = bound; g_exitKeyHeld = true; }
-                else if (g_bindTarget == 4) { settings.menuKey = bound; g_menuKeyHeld = true; }
-                else if (g_bindTarget == 3) { settings.friendKey = bound; }
-                else if (g_bindTarget == 1) {
-                    settings.silentAimKey = bound;
-                    settings.silentAimLmbOnly = true;
-                }
-                else if (g_bindTarget == 9) {
-                    settings.espToggleKey = bound;
-                    g_espToggleKeyHeld = true;
-                }
-                else if (g_bindTarget == 10) {
-                    if (FeatureAllowed(kFeatFastDrop)) {
-                        settings.fastDropKey = bound;
-                        g_fastDropKeyHeld = true;
-                    }
-                }
-                else if (g_bindTarget == 11) {
-                    const bool taken = bound == settings.menuKey || bound == settings.exitKey ||
-                                       bound == settings.aimToggleKey ||
-                                       bound == settings.silentToggleKey ||
-                                       bound == settings.screenshotKey ||
-                                       bound == settings.friendKey ||
-                                       bound == settings.aimKey ||
-                                       bound == settings.silentAimKey ||
-                                       bound == settings.espToggleKey ||
-                                       bound == settings.fastDropKey;
-                    if (!taken) {
-                        settings.fastSpeedKey = bound;
-                        g_fastSpeedKeyHeld = true;
-                    }
-                }
-                else if (g_bindTarget == 12) {
-                    if (aegis_guard::IsVipPlan()) {
-                        const bool taken = bound == settings.menuKey || bound == settings.exitKey ||
-                                           bound == settings.aimToggleKey ||
-                                           bound == settings.silentToggleKey ||
-                                           bound == settings.screenshotKey ||
-                                           bound == settings.espToggleKey ||
-                                           bound == settings.fastDropKey ||
-                                           bound == settings.fastSpeedKey;
-                        if (!taken) {
-                            settings.telekillKey = bound;
-                        }
-                    }
-                }
-                else { settings.aimKey = bound; }
-                SaveConfig(settings);
-            }
-            const bool aimTogDown = !g_bindArmed && settings.aimToggleKey != 0 &&
-                                    ((GetAsyncKeyState(settings.aimToggleKey) & 0x8000) != 0);
-            if (aimTogDown && !g_aimToggleKeyHeld) {
-                settings.aimbot = !settings.aimbot;
-                if (!settings.aimbot) {
-                    g_aimToggled = false;
-                    g_aimKeyPrev = false;
-                    ResetAimRuntimeState();
-                }
-                SaveConfig(settings);
-            }
-            g_aimToggleKeyHeld = aimTogDown || g_bindArmed;
-
-            const bool silTogDown = !g_bindArmed && settings.silentToggleKey != 0 &&
-                                    ((GetAsyncKeyState(settings.silentToggleKey) & 0x8000) != 0);
-            if (silTogDown && !g_silentToggleKeyHeld) {
-                settings.silentAim = !settings.silentAim;
-                if (!settings.silentAim)
-                    DisarmSilentAim(settings);
-                SaveConfig(settings);
-            }
-            g_silentToggleKeyHeld = silTogDown || g_bindArmed;
+            if (bound)
+                ApplyBoundKey(settings, bound);
             const bool menuKeyDown = !g_bindArmed && (
                 (settings.menuKey && ((GetAsyncKeyState(settings.menuKey) & 0x8000) != 0)) ||
                 (settings.menuKey == VK_INSERT && ((GetAsyncKeyState(VK_F4) & 0x8000) != 0)));
@@ -309,7 +309,7 @@ int Run(const wchar_t* processName)
             const bool exitKeyDown = !g_bindArmed && (
                 (settings.exitKey && ((GetAsyncKeyState(settings.exitKey) & 0x8000) != 0)) ||
                 (settings.exitKey == VK_END && ((GetAsyncKeyState(VK_F12) & 0x8000) != 0)));
-            if ((exitKeyDown && !g_exitKeyHeld) || g_requestExit) return 0;
+            if ((exitKeyDown && !g_exitKeyHeld) || g_requestExit) return cleanupRun(0);
             g_exitKeyHeld = exitKeyDown || g_bindArmed;
 
             // Same foreground gate as the main loop. The previous form only
@@ -341,7 +341,7 @@ int Run(const wchar_t* processName)
 
     if (!ovCreated && !CreateOverlay(ov, GetModuleHandleW(nullptr))) {
         std::printf("cannot create the overlay window\n");
-        return 1;
+        return cleanupRun(1);
     }
 
     WindowSearch ws;
@@ -354,8 +354,18 @@ int Run(const wchar_t* processName)
 
     // A minimised game has a 0x0 client rect, so window discovery fails and the
     // whole run dies on a technicality. Waiting costs nothing and turns "try
-    // again" into "it just works".
+    // again" into "it just works". Still abort immediately if the target closes
+    // or the unload hotkey is pressed.
     for (int attempt = 0; attempt < 180 && !ws.best; ++attempt) {
+        if ((g_proc && WaitForSingleObject(g_proc, 0) == WAIT_OBJECT_0) || g_requestExit)
+            return cleanupRun(0);
+        const bool waitExitKey = !g_bindArmed && (
+            (settings.exitKey && ((GetAsyncKeyState(settings.exitKey) & 0x8000) != 0)) ||
+            (settings.exitKey == VK_END && ((GetAsyncKeyState(VK_F12) & 0x8000) != 0)));
+        if (waitExitKey && !g_exitKeyHeld)
+            return cleanupRun(0);
+        g_exitKeyHeld = waitExitKey || g_bindArmed;
+
         ws.area = 0;
         ws.best = nullptr;
         EnumWindows(FindGameWindow, reinterpret_cast<LPARAM>(&ws));
@@ -367,7 +377,7 @@ int Run(const wchar_t* processName)
     }
     if (!ws.best) {
         std::printf("game window not found\n");
-        return 1;
+        return cleanupRun(1);
     }
     g_gameHwnd = ws.best;
     SyncStreamProof(ov.hwnd, settings.streamProof, true);
@@ -397,7 +407,7 @@ int Run(const wchar_t* processName)
         MSG msg{};
         while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
             if (msg.message == WM_QUIT)
-                goto done;
+                return cleanupRun(0);
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
@@ -429,14 +439,12 @@ int Run(const wchar_t* processName)
                 SetForegroundWindow(ws.best);
         }
 
-        // ESP master toggle. This used to be a hardcoded F1 poll with a 200 ms
-        // Sleep that stalled the whole frame every press; it is now an
-        // ini-backed key with edge detection, so holding it toggles exactly
-        // once, config changes pick it up, and nothing blocks the loop.
+        // ESP master hotkey (supports Toggle or Hold activation mode).
         {
             const bool espKeyDown = !g_bindArmed && settings.espToggleKey != 0 &&
                                     ((GetAsyncKeyState(settings.espToggleKey) & 0x8000) != 0);
-            if (espKeyDown && !g_espToggleKeyHeld) {
+            g_espHoldDown = espKeyDown;
+            if (!settings.espHoldMode && espKeyDown && !g_espToggleKeyHeld) {
                 settings.enabled = !settings.enabled;
                 SaveConfig(settings);
                 std::printf("esp %s (%s)\n", settings.enabled ? "ON" : "OFF",
@@ -489,9 +497,10 @@ int Run(const wchar_t* processName)
             g_fastDropKeyHeld = dropKeyDown || g_bindArmed;
         }
 
-        // Fast Speed toggle hotkey (default F10). Edge-detected; ignored while binding.
+        // Healer Speed hotkey (default F10). Toggle mode flips Enable; Hold mode drives boost while held.
         {
-            const bool spdKeyDown = !g_bindArmed && settings.fastSpeedKey != 0 &&
+            const bool spdKeyDown = !g_bindArmed && !settings.fastSpeedHoldMode &&
+                                    settings.fastSpeedKey != 0 &&
                                     ((GetAsyncKeyState(settings.fastSpeedKey) & 0x8000) != 0);
             if (spdKeyDown && !g_fastSpeedKeyHeld) {
                 settings.fastSpeedEnabled = !settings.fastSpeedEnabled;
@@ -520,40 +529,8 @@ int Run(const wchar_t* processName)
             g_screenshotKeyHeld = shotKeyDown || g_bindArmed;
         }
 
-        // Aimbot toggle hotkey (default F8) and Silent Aim toggle hotkey (default F9).
-        {
-            const bool aimTogDown = !g_bindArmed && settings.aimToggleKey != 0 &&
-                                    ((GetAsyncKeyState(settings.aimToggleKey) & 0x8000) != 0);
-            if (aimTogDown && !g_aimToggleKeyHeld) {
-                settings.aimbot = !settings.aimbot;
-                if (!settings.aimbot) {
-                    if (g_bindArmed && g_bindTarget == 0)
-                        g_bindArmed = false;
-                    g_aimToggled = false;
-                    g_aimKeyPrev = false;
-                    ResetAimRuntimeState();
-                }
-                SaveConfig(settings);
-                std::printf("aimbot %s (%s)\n", settings.aimbot ? "ON" : "OFF",
-                            KeyName(settings.aimToggleKey));
-            }
-            g_aimToggleKeyHeld = aimTogDown || g_bindArmed;
-
-            const bool silTogDown = !g_bindArmed && settings.silentToggleKey != 0 &&
-                                    ((GetAsyncKeyState(settings.silentToggleKey) & 0x8000) != 0);
-            if (silTogDown && !g_silentToggleKeyHeld) {
-                settings.silentAim = !settings.silentAim;
-                if (!settings.silentAim) {
-                    if (g_bindArmed && g_bindTarget == 1)
-                        g_bindArmed = false;
-                    DisarmSilentAim(settings);
-                }
-                SaveConfig(settings);
-                std::printf("silent aim %s (%s)\n", settings.silentAim ? "ON" : "OFF",
-                            KeyName(settings.silentToggleKey));
-            }
-            g_silentToggleKeyHeld = silTogDown || g_bindArmed;
-        }
+        // Aimbot & Silent Aim enable/disable directly via their menu checkboxes;
+        // Aim key & Silent key drive Hold/Toggle/Always activation inside targeting.
 
         // Configurable close-cheat hotkey (default END; also F12 fallback when END is active).
         const bool exitKeyDown = !g_bindArmed && (
@@ -728,7 +705,7 @@ int Run(const wchar_t* processName)
         // Airborne: measurement plus telemetry, in one gated block. With both
         // airborne views off there is no map traffic and no entity scan - the
         // only cost left is the boolean that decides.
-        if (settings.airTags || settings.fastDropMeter) {
+        if (settings.airTags || (FeatureAllowed(kFeatFastDrop) && settings.fastDropMeter)) {
             UpdateAirTracking(entities, settings.airSmooth);
 
             // One line per phase change on the local player, then one line a
@@ -790,10 +767,13 @@ int Run(const wchar_t* processName)
         // Collect fresh live skeletal rigs BEFORE ResolveRiders so every entity
         // (on foot, in a vehicle, or parachuting) binds to ONE live transform
         // shared identically by box, skeleton, name, aimbot, triggerbot, and silent aim.
+        const bool espRigActive =
+            settings.enabled && (!settings.espHoldMode || settings.espToggleKey == 0 || g_espHoldDown);
         const bool wantRigScan = live.valid &&
-            ((settings.enabled
+            ((espRigActive
                 && (settings.drawSkeleton || settings.drawBox || settings.drawNames)) ||
-             settings.aimbot || settings.silentAim);
+             settings.aimbot || settings.silentAim ||
+             (aegis_guard::IsVipPlan() && settings.telekillEnabled));
         if (wantRigScan) {
             // Low-end mode refreshes the rig list every other frame. The list is
             // a model->transform map; the bone poses the box and the aim read are
@@ -898,139 +878,8 @@ int Run(const wchar_t* processName)
         // Poll the bind capture before the aimbot runs, so a key picked this
         // frame is already the key being held this frame.
         const int bound = PollAimKeyBind();
-        if (bound) {
-            if (g_bindTarget == 7) {
-                settings.silentToggleKey = bound;
-                g_silentToggleKeyHeld = true;
-                std::printf("silent toggle key bound to %s (0x%02X)\n",
-                            KeyName(bound), bound);
-                SaveConfig(settings);
-            } else if (g_bindTarget == 6) {
-                settings.aimToggleKey = bound;
-                g_aimToggleKeyHeld = true;
-                std::printf("aimbot toggle key bound to %s (0x%02X)\n",
-                            KeyName(bound), bound);
-                SaveConfig(settings);
-            } else if (g_bindTarget == 5) {
-                settings.exitKey = bound;
-                g_exitKeyHeld = true;
-                std::printf("exit cheat key bound to %s (0x%02X) [session]\n",
-                            KeyName(bound), bound);
-            } else if (g_bindTarget == 4) {
-                settings.menuKey = bound;
-                g_menuKeyHeld = true;
-                std::printf("menu key bound to %s (0x%02X) [session]\n",
-                            KeyName(bound), bound);
-            } else if (g_bindTarget == 3) {
-                settings.friendKey = bound;
-                std::printf("friend key bound to %s (0x%02X)\n",
-                            KeyName(bound), bound);
-                SaveConfig(settings);
-            } else if (g_bindTarget == 1) {
-                settings.silentAimKey = bound;
-                settings.silentAimLmbOnly = true;
-                std::printf("silent key bound to %s (0x%02X)\n",
-                            KeyName(bound), bound);
-                SaveConfig(settings);
-            } else if (g_bindTarget == 8) {
-                settings.screenshotKey = bound;
-                g_screenshotKeyHeld = true;
-                std::printf("screenshot key bound to %s (0x%02X)\n",
-                            KeyName(bound), bound);
-                SaveConfig(settings);
-            } else if (g_bindTarget == 9) {
-                // One key, one job. A key already driving another hotkey is
-                // refused rather than quietly producing two actions on one
-                // press, which is the only way "no conflicts" can be true.
-                const bool taken = bound == settings.menuKey || bound == settings.exitKey ||
-                                   bound == settings.aimToggleKey ||
-                                   bound == settings.silentToggleKey ||
-                                   bound == settings.screenshotKey ||
-                                   bound == settings.friendKey ||
-                                   bound == settings.aimKey ||
-                                   bound == settings.silentAimKey ||
-                                   bound == settings.fastDropKey ||
-                                   bound == settings.fastSpeedKey;
-                if (taken) {
-                    std::printf("esp toggle key %s already drives another action - kept %s\n",
-                                KeyName(bound), KeyName(settings.espToggleKey));
-                } else {
-                    settings.espToggleKey = bound;
-                    g_espToggleKeyHeld = true;
-                    std::printf("esp toggle key bound to %s (0x%02X)\n",
-                                KeyName(bound), bound);
-                    SaveConfig(settings);
-                }
-            } else if (g_bindTarget == 10) {
-                if (FeatureAllowed(kFeatFastDrop)) {
-                    // Same conflict rule as the ESP key. Also refuses the ESP key
-                    // itself, so F1 cannot mean two switches at once.
-                    const bool taken = bound == settings.menuKey || bound == settings.exitKey ||
-                                       bound == settings.aimToggleKey ||
-                                       bound == settings.silentToggleKey ||
-                                       bound == settings.screenshotKey ||
-                                       bound == settings.friendKey ||
-                                       bound == settings.aimKey ||
-                                       bound == settings.silentAimKey ||
-                                       bound == settings.espToggleKey ||
-                                       bound == settings.fastSpeedKey;
-                    if (taken) {
-                        std::printf("force down key %s already drives another action - kept %s\n",
-                                    KeyName(bound), KeyName(settings.fastDropKey));
-                    } else {
-                        settings.fastDropKey = bound;
-                        g_fastDropKeyHeld = true;
-                        std::printf("force down key bound to %s (0x%02X)\n",
-                                    KeyName(bound), bound);
-                        SaveConfig(settings);
-                    }
-                }
-            } else if (g_bindTarget == 11) {
-                const bool taken = bound == settings.menuKey || bound == settings.exitKey ||
-                                   bound == settings.aimToggleKey ||
-                                   bound == settings.silentToggleKey ||
-                                   bound == settings.screenshotKey ||
-                                   bound == settings.friendKey ||
-                                   bound == settings.aimKey ||
-                                   bound == settings.silentAimKey ||
-                                   bound == settings.espToggleKey ||
-                                   bound == settings.fastDropKey;
-                if (taken) {
-                    std::printf("healer speed key %s already drives another action - kept %s\n",
-                                KeyName(bound), KeyName(settings.fastSpeedKey));
-                } else {
-                    settings.fastSpeedKey = bound;
-                    g_fastSpeedKeyHeld = true;
-                    std::printf("healer speed key bound to %s (0x%02X)\n",
-                                KeyName(bound), bound);
-                    SaveConfig(settings);
-                }
-            } else if (g_bindTarget == 12) {
-                if (aegis_guard::IsVipPlan()) {
-                    const bool taken = bound == settings.menuKey || bound == settings.exitKey ||
-                                       bound == settings.aimToggleKey ||
-                                       bound == settings.silentToggleKey ||
-                                       bound == settings.screenshotKey ||
-                                       bound == settings.espToggleKey ||
-                                       bound == settings.fastDropKey ||
-                                       bound == settings.fastSpeedKey;
-                    if (taken) {
-                        std::printf("telekill key %s already drives another action - kept %s\n",
-                                    KeyName(bound), KeyName(settings.telekillKey));
-                    } else {
-                        settings.telekillKey = bound;
-                        std::printf("telekill key bound to %s (0x%02X)\n",
-                                    KeyName(bound), bound);
-                        SaveConfig(settings);
-                    }
-                }
-            } else {
-                settings.aimKey = bound;
-                std::printf("aim key bound to %s (0x%02X)\n",
-                            KeyName(bound), bound);
-                SaveConfig(settings);
-            }
-        }
+        if (bound)
+            ApplyBoundKey(settings, bound);
 
         // Manual friend marking. The nearest character to the crosshair inside
         // the aim fov is the one you are pointing at, which is the same rule the
@@ -1376,15 +1225,5 @@ int Run(const wchar_t* processName)
         pacer.waitUntil(frameNextTargetSec);
     }
 
-done:
-    ResetTelekill(false, 0);
-    ShutdownFastDropHook();
-    ShutdownSilentAim();
-    DestroySurface(ov);
-    if (ov.hwnd)
-        DestroyWindow(ov.hwnd);
-    FastDropReleaseInputs("overlay exit");
-    if (g_proc)
-        CloseHandle(g_proc);
-    return 0;
+    return cleanupRun(0);
 }

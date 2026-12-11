@@ -18,7 +18,7 @@ bool SaveConfigToPath(const Settings& s, const std::string& path)
     std::fprintf(f, "draw_names %d\n", s.drawNames ? 1 : 0);
     std::fprintf(f, "draw_label %d\n", s.drawLabel ? 1 : 0);
     std::fprintf(f, "air_tags %d\n", s.airTags ? 1 : 0);
-    std::fprintf(f, "fast_drop_meter %d\n", s.fastDropMeter ? 1 : 0);
+    std::fprintf(f, "fast_drop_meter %d\n", (FeatureAllowed(kFeatFastDrop) && s.fastDropMeter) ? 1 : 0);
     std::fprintf(f, "air_min_fall %.2f\n", s.airMinFall);
     std::fprintf(f, "air_smooth %.2f\n", s.airSmooth);
     std::fprintf(f, "draw_self %d\n", s.drawSelf ? 1 : 0);
@@ -124,6 +124,7 @@ bool SaveConfigToPath(const Settings& s, const std::string& path)
     std::fprintf(f, "exit_key %d\n", VK_END);
     std::fprintf(f, "screenshot_key %d\n", s.screenshotKey);
     std::fprintf(f, "esp_toggle_key %d\n", s.espToggleKey);
+    std::fprintf(f, "esp_hold_mode %d\n", s.espHoldMode ? 1 : 0);
     std::fprintf(f, "no_fall_damage %d\n", (FeatureAllowed(kFeatFastDrop) && s.noFallDamage) ? 1 : 0);
     std::fprintf(f, "fast_drop_armed %d\n", (FeatureAllowed(kFeatFastDrop) && s.fastDropArmed) ? 1 : 0);
     std::fprintf(f, "fast_drop_key %d\n", s.fastDropKey);
@@ -134,10 +135,12 @@ bool SaveConfigToPath(const Settings& s, const std::string& path)
     std::fprintf(f, "fast_drop_pitch %.3f\n", static_cast<double>(s.fastDropPitchDeg));
     std::fprintf(f, "fast_drop_hold_w %d\n", s.fastDropHoldW ? 1 : 0);
     std::fprintf(f, "fast_speed_enabled %d\n", s.fastSpeedEnabled ? 1 : 0);
+    std::fprintf(f, "fast_speed_hold_mode %d\n", s.fastSpeedHoldMode ? 1 : 0);
     std::fprintf(f, "fast_speed_mult %.3f\n", static_cast<double>(s.fastSpeedMult));
     std::fprintf(f, "fast_speed_no_fall %d\n", s.fastSpeedNoFall ? 1 : 0);
     std::fprintf(f, "fast_speed_key %d\n", s.fastSpeedKey);
     std::fprintf(f, "telekill %d\n", (aegis_guard::IsVipPlan() && s.telekillEnabled) ? 1 : 0);
+    std::fprintf(f, "telekill_hold_mode %d\n", s.telekillHoldMode ? 1 : 0);
     std::fprintf(f, "telekill_key %d\n", s.telekillKey);
     std::fprintf(f, "telekill_use_aimbot %d\n", s.telekillUseAimbot ? 1 : 0);
     std::fprintf(f, "telekill_auto_shoot %d\n", s.telekillAutoShoot ? 1 : 0);
@@ -161,7 +164,8 @@ bool SaveConfigToPath(const Settings& s, const std::string& path)
     std::fprintf(f, "silent_toggle_key %d\n", s.silentToggleKey);
     std::fprintf(f, "silent_fov %.3f\n", static_cast<double>(s.silentAimFov));
     std::fprintf(f, "silent_bone %d\n", s.silentAimBone);
-    std::fprintf(f, "silent_lmb_only %d\n", s.silentAimLmbOnly ? 1 : 0);
+    std::fprintf(f, "silent_activation %d\n", s.silentAimActivation);
+    std::fprintf(f, "silent_lmb_only %d\n", (s.silentAimActivation != 2) ? 1 : 0);
     std::fprintf(f, "silent_ray_hook %d\n", s.silentAimRayHook ? 1 : 0);
     std::fprintf(f, "silent_predict %d\n", s.silentAimPredict ? 1 : 0);
     std::fprintf(f, "silent_draw_fov %d\n", s.silentAimDrawFov ? 1 : 0);
@@ -196,9 +200,13 @@ void ApplyConfigPreset(Settings& s, int preset, bool preserveBindsAndFriends = t
     const int keepSilKey      = s.silentAimKey;
     const int keepSilTogKey   = s.silentToggleKey;
     const int keepEspTogKey   = s.espToggleKey;
-    const int keepDropKey     = s.fastDropKey;
-    const int keepSpeedKey    = s.fastSpeedKey;
-    const int keepTelekillKey = s.telekillKey;
+    const bool keepEspHold     = s.espHoldMode;
+    const int keepDropKey      = s.fastDropKey;
+    const bool keepDropHold    = s.fastDropHoldMode;
+    const int keepSpeedKey     = s.fastSpeedKey;
+    const bool keepSpeedHold   = s.fastSpeedHoldMode;
+    const int keepTelekillKey  = s.telekillKey;
+    const bool keepTelekillHold = s.telekillHoldMode;
     const int keepFriendKey   = s.friendKey;
     const int keepShotKey     = s.screenshotKey;
     const int keepMenuKey     = s.menuKey;
@@ -498,9 +506,13 @@ void ApplyConfigPreset(Settings& s, int preset, bool preserveBindsAndFriends = t
         s.silentAimKey    = keepSilKey;
         s.silentToggleKey = keepSilTogKey;
         s.espToggleKey    = keepEspTogKey;
+        s.espHoldMode     = keepEspHold;
         s.fastDropKey     = keepDropKey;
+        s.fastDropHoldMode = keepDropHold;
         s.fastSpeedKey    = keepSpeedKey;
+        s.fastSpeedHoldMode = keepSpeedHold;
         s.telekillKey     = keepTelekillKey;
+        s.telekillHoldMode = keepTelekillHold;
         s.friendKey       = keepFriendKey;
         s.screenshotKey   = keepShotKey;
         s.menuKey         = keepMenuKey;
@@ -510,8 +522,11 @@ void ApplyConfigPreset(Settings& s, int preset, bool preserveBindsAndFriends = t
         SetFriendSpec(s.friendSpec);
     }
 
-    if (!FeatureAllowed(kFeatFastDrop))
+    s.silentAimLmbOnly = (s.silentAimActivation != 2);
+    if (!FeatureAllowed(kFeatFastDrop)) {
         s.fastDropArmed = false;
+        s.fastDropMeter = false;
+    }
     if (!FeatureAllowed(kFeatTelekill))
         s.telekillEnabled = false;
 }
@@ -535,6 +550,7 @@ bool LoadConfigFromPath(Settings& s, const std::string& path, bool createDefault
     bool sawEnableAimbot = false;
     bool sawSilentAim = false;
     bool sawAimToggleKey = false;
+    bool sawSilentActivation = false;
     char key[64]{};
     while (std::fscanf(f, "%63s", key) == 1) {
         // Parsed before the main chain and out of it on purpose: MSVC stops at
@@ -554,6 +570,9 @@ bool LoadConfigFromPath(Settings& s, const std::string& path, bool createDefault
                 int v = 0;
                 if (std::fscanf(f, "%d", &v) == 1)
                     s.telekillEnabled = (v != 0) && aegis_guard::IsVipPlan();
+            } else if (std::strcmp(key, "telekill_hold_mode") == 0) {
+                int v = 1;
+                if (std::fscanf(f, "%d", &v) == 1) s.telekillHoldMode = v != 0;
             } else if (std::strcmp(key, "telekill_key") == 0) {
                 int v = 0;
                 if (std::fscanf(f, "%d", &v) == 1 && v >= 0 && v < 256) s.telekillKey = v;
@@ -602,6 +621,21 @@ bool LoadConfigFromPath(Settings& s, const std::string& path, bool createDefault
             int v = 0;
             if (std::fscanf(f, "%d", &v) == 1)
                 s.espToggleKey = (std::max)(0, (std::min)(255, v));
+            continue;
+        }
+        if (std::strcmp(key, "esp_hold_mode") == 0) {
+            int v = 0;
+            if (std::fscanf(f, "%d", &v) == 1)
+                s.espHoldMode = v != 0;
+            continue;
+        }
+        if (std::strcmp(key, "silent_activation") == 0) {
+            int v = 0;
+            if (std::fscanf(f, "%d", &v) == 1) {
+                s.silentAimActivation = (std::max)(0, (std::min)(2, v));
+                s.silentAimLmbOnly = (s.silentAimActivation != 2);
+                sawSilentActivation = true;
+            }
             continue;
         }
         if (std::strcmp(key, "no_fall_damage") == 0) {
@@ -662,6 +696,12 @@ bool LoadConfigFromPath(Settings& s, const std::string& path, bool createDefault
             int v = 0;
             if (std::fscanf(f, "%d", &v) == 1)
                 s.fastSpeedEnabled = v != 0;
+            continue;
+        }
+        if (std::strcmp(key, "fast_speed_hold_mode") == 0) {
+            int v = 0;
+            if (std::fscanf(f, "%d", &v) == 1)
+                s.fastSpeedHoldMode = v != 0;
             continue;
         }
         if (std::strcmp(key, "fast_speed_mult") == 0) {
@@ -734,7 +774,7 @@ bool LoadConfigFromPath(Settings& s, const std::string& path, bool createDefault
         }
         else if (std::strcmp(key, "fast_drop_meter") == 0) {
             int v = 0;
-            if (std::fscanf(f, "%d", &v) == 1) s.fastDropMeter = v != 0;
+            if (std::fscanf(f, "%d", &v) == 1) s.fastDropMeter = (v != 0) && FeatureAllowed(kFeatFastDrop);
         }
         else if (std::strcmp(key, "air_min_fall") == 0) {
             float v = 0.0f;
@@ -1208,8 +1248,13 @@ bool LoadConfigFromPath(Settings& s, const std::string& path, bool createDefault
         s.aimbot = true;
     if (!sawSilentAim)
         s.silentAim = true;
-    if (!FeatureAllowed(kFeatFastDrop))
+    if (!sawSilentActivation)
+        s.silentAimActivation = s.silentAimLmbOnly ? 0 : 2;
+    s.silentAimLmbOnly = (s.silentAimActivation != 2);
+    if (!FeatureAllowed(kFeatFastDrop)) {
         s.fastDropArmed = false;
+        s.fastDropMeter = false;
+    }
     if (!FeatureAllowed(kFeatTelekill))
         s.telekillEnabled = false;
     return true;
