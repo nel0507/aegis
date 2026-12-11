@@ -106,7 +106,7 @@ struct LoaderState {
     std::mutex mtx;
     std::mutex toastMtx;
     std::string apiBaseUrl = "https://rosaegis.vercel.app";
-    std::string loaderVersion = "1.6.5";
+    std::string loaderVersion = "1.6.8";
     std::string hwid;
 
     // Server status
@@ -1250,7 +1250,7 @@ void LoadConfig() {
     // Production builds lock the verified HTTPS server endpoint (encrypted at compile time)
     // so loader.ini or registry edits cannot redirect license auth to a fake local server.
     g_state.apiBaseUrl = AEGIS_XOR("https://rosaegis.vercel.app");
-    g_state.loaderVersion = "1.6.5";
+    g_state.loaderVersion = "1.6.8";
 #else
     wchar_t exePath[MAX_PATH] = {};
     GetModuleFileNameW(nullptr, exePath, MAX_PATH);
@@ -2830,11 +2830,11 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR lpCmdLine, int) {
         g_state.cloudLastSyncUnix = static_cast<long long>(std::time(nullptr));
         g_state.latestRelease.available = true;
         g_state.latestRelease.mandatory = false;
-        g_state.latestRelease.version = "1.6.5";
+        g_state.latestRelease.version = "1.6.8";
         g_state.latestRelease.channel = "stable";
         g_state.latestRelease.sha256 = "22f0cb666d15d2a37078276529e3a0149888ac60b558aa6496f5c577eb39fb7b";
         g_state.latestRelease.changelog =
-            "Aegis 1.6.5\n- Fixed launch handshake rejecting PCs whose clock was more than 5 minutes off\n- Launch failures now name the exact check that refused the client\n"
+            "Aegis 1.6.8\n- Loader now connects directly to the main Aegis service\n- Removed deployment host tags from error messages\n"
             "- Faster entity walk, lower frame cost";
     }
 #endif
