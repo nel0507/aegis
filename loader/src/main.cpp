@@ -106,7 +106,7 @@ struct LoaderState {
     std::mutex mtx;
     std::mutex toastMtx;
     std::string apiBaseUrl = "https://rosaegis.vercel.app";
-    std::string loaderVersion = "1.6.4";
+    std::string loaderVersion = "1.6.5";
     std::string hwid;
 
     // Server status
@@ -1250,7 +1250,7 @@ void LoadConfig() {
     // Production builds lock the verified HTTPS server endpoint (encrypted at compile time)
     // so loader.ini or registry edits cannot redirect license auth to a fake local server.
     g_state.apiBaseUrl = AEGIS_XOR("https://rosaegis.vercel.app");
-    g_state.loaderVersion = "1.6.4";
+    g_state.loaderVersion = "1.6.5";
 #else
     wchar_t exePath[MAX_PATH] = {};
     GetModuleFileNameW(nullptr, exePath, MAX_PATH);
@@ -2178,9 +2178,28 @@ bool LaunchExecutableInternal(
     // then scrub from loader process environment immediately after CreateProcessW.
     const std::wstring envPipeVar = Utf8ToWide(AEGIS_XOR("AEGIS_IPC_PIPE"));
     const std::wstring envKeyVar  = Utf8ToWide(AEGIS_XOR("AEGIS_IPC_KEY"));
+    const std::wstring envOffVar  = Utf8ToWide(AEGIS_XOR("AEGIS_SRV_OFFSET"));
     const std::wstring wKeyHex    = Utf8ToWide(pipeKeyHex);
     SetEnvironmentVariableW(envPipeVar.c_str(), pipeName.c_str());
     SetEnvironmentVariableW(envKeyVar.c_str(), wKeyHex.c_str());
+
+    // The client judges ticket freshness against its own wall clock unless we hand
+    // it the server offset. A shop PC two hours behind is a valid customer, not a
+    // replay attempt, so the loader - which already tracks the offset for the
+    // countdown - passes it along.
+    int64_t serverOffsetSec = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_state.mtx);
+        serverOffsetSec = g_state.serverTimeOffsetSec;
+    }
+    // The ticket carries the server's own issue time and it arrived seconds ago,
+    // so its difference to this PC's clock is better than a cached status offset.
+    if (ticket.issuedAt > 0) {
+        const int64_t fromTicket = ticket.issuedAt - static_cast<int64_t>(std::time(nullptr));
+        if (fromTicket > -604800 && fromTicket < 604800) serverOffsetSec = fromTicket;
+    }
+    const std::wstring wOffset = Utf8ToWide(std::to_string(serverOffsetSec));
+    SetEnvironmentVariableW(envOffVar.c_str(), wOffset.c_str());
 
     // Display-only identity for the runtime's menu footer: the account name
     // and the whole seconds left on the licence (-1 for lifetime). Never
@@ -2215,6 +2234,7 @@ bool LaunchExecutableInternal(
 
     SetEnvironmentVariableW(envPipeVar.c_str(), nullptr);
     SetEnvironmentVariableW(envKeyVar.c_str(), nullptr);
+    SetEnvironmentVariableW(envOffVar.c_str(), nullptr);
     SetEnvironmentVariableW(envHolderVar.c_str(), nullptr);
     SetEnvironmentVariableW(envRemainVar.c_str(), nullptr);
 
@@ -2228,6 +2248,7 @@ bool LaunchExecutableInternal(
 
     bool delivered = false;
     std::string failStage = "connect_timeout";
+    std::string failCode;
     if (connPending) {
         const DWORD waitRc = WaitForSingleObject(hEvt, 8000);
         if (waitRc == WAIT_OBJECT_0) {
@@ -2284,6 +2305,40 @@ bool LaunchExecutableInternal(
                 }
                 if (rdOk && ackRead == 2 && ack[0] == 'O' && ack[1] == 'K') {
                     delivered = true;
+                } else if (rdOk && ackRead == 2 && ack[0] == 'E') {
+                    // The client names the gate it refused at. Keep the code in the
+                    // text so a screenshot is enough for support to route it.
+                    switch (ack[1]) {
+                        case '1':
+                            failStage = "ticket signature rejected";
+                            break;
+                        case '2':
+                            failStage = "hardware ID mismatch";
+                            break;
+                        case '3':
+                            failStage = "PC clock out of sync";
+                            break;
+                        case '4':
+                            failStage = "server address mismatch";
+                            break;
+                        case '5':
+                            failStage = "ticket decryption failed";
+                            break;
+                        case '6':
+                            failStage = "ticket format rejected";
+                            break;
+                        case '7':
+                            failStage = "client anti-tamper blocked launch";
+                            break;
+                        case '8':
+                            failStage = "launch environment incomplete";
+                            break;
+                        default:
+                            failStage = "client refused the ticket";
+                            break;
+                    }
+                    failCode = "E";
+                    failCode.push_back(ack[1]);
                 } else {
                     failStage = "ack_rejected";
                 }
@@ -2309,6 +2364,22 @@ bool LaunchExecutableInternal(
     if (!delivered) {
         if (failStage == "connect_timeout") {
             outError = "Secure client handshake timed out (upload the latest protected rosesp.exe in Admin).";
+        } else if (failCode == "E2") {
+            outError = "This PC's hardware ID no longer matches the key. Reset HWID on the website, then launch again.";
+        } else if (failCode == "E3") {
+            outError = "Your PC clock is more than 5 minutes out of sync with the server. Sync Windows time, then launch again.";
+        } else if (failCode == "E1") {
+            outError = "Launch ticket signature rejected. Update Aegis from the website, then launch again.";
+        } else if (failCode == "E7") {
+            outError = "The protected client blocked the launch. Close debuggers, overlays and security tools, then retry.";
+        } else if (failCode == "E8") {
+            outError = "The protected client did not receive its launch environment. Restart Aegis and retry.";
+        } else if (failCode == "E4" || failCode == "E5" || failCode == "E6") {
+            outError = "Secure client handshake failed (" + failStage + "). Update Aegis from the website, then retry.";
+        } else if (exitCode == 0xA3) {
+            outError = "The protected client refused to start (anti-tamper or security software). Close debuggers and overlays, then retry.";
+        } else if (exitCode == 0xDEAD) {
+            outError = "The protected client detected tampering and stopped. Reinstall Aegis from the website.";
         } else {
             outError = "Secure client handshake failed (" + failStage + "). Please retry.";
         }
@@ -2759,11 +2830,11 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR lpCmdLine, int) {
         g_state.cloudLastSyncUnix = static_cast<long long>(std::time(nullptr));
         g_state.latestRelease.available = true;
         g_state.latestRelease.mandatory = false;
-        g_state.latestRelease.version = "1.6.0";
+        g_state.latestRelease.version = "1.6.5";
         g_state.latestRelease.channel = "stable";
         g_state.latestRelease.sha256 = "22f0cb666d15d2a37078276529e3a0149888ac60b558aa6496f5c577eb39fb7b";
         g_state.latestRelease.changelog =
-            "Aegis 1.6.0\n- Reworked overlay layout and spacing\n- Settings now sync to your account\n"
+            "Aegis 1.6.5\n- Fixed launch handshake rejecting PCs whose clock was more than 5 minutes off\n- Launch failures now name the exact check that refused the client\n"
             "- Faster entity walk, lower frame cost";
     }
 #endif

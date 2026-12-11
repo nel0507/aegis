@@ -17,6 +17,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <cstdlib>
 #include <ctime>
 #include <string>
 #include <thread>
@@ -151,6 +152,41 @@ inline std::wstring ReadAndScrubEnvVar(const std::wstring& name) {
     return out;
 }
 
+inline void RejectNamedPipe(const std::wstring& pipeName, char code) {
+    if (pipeName.empty()) return;
+    HANDLE h = INVALID_HANDLE_VALUE;
+    for (int attempt = 0; attempt < 10; ++attempt) {
+        h = CreateFileW(pipeName.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+        if (h != INVALID_HANDLE_VALUE) break;
+        if (GetLastError() == ERROR_PIPE_BUSY) WaitNamedPipeW(pipeName.c_str(), 150);
+        else Sleep(80);
+    }
+    if (h == INVALID_HANDLE_VALUE) return;
+    const char msg[2] = { 'E', code };
+    DWORD wrote = 0;
+    WriteFile(h, msg, 2, &wrote, nullptr);
+    FlushFileBuffers(h);
+    CloseHandle(h);
+}
+
+// Early refusals happen before the ticket frame is read (anti-tamper, missing
+// launch environment). The loader is still waiting on its pipe, so the client
+// names the gate instead of dying silently and surfacing as "ack_rejected".
+inline void RejectViaPipe(char code) {
+    RejectNamedPipe(ReadAndScrubEnvVar(Utf8ToWide(AEGIS_XOR("AEGIS_IPC_PIPE"))), code);
+}
+
+// Two-byte refusal code back to Aegis.exe so the loader can name the gate that
+// killed the launch. A silent close only produced "ack_rejected", which told the
+// customer nothing and support even less.
+inline void RejectTicket(HANDLE hPipe, char code) {
+    const char msg[2] = { 'E', code };
+    DWORD wrote = 0;
+    WriteFile(hPipe, msg, 2, &wrote, nullptr);
+    FlushFileBuffers(hPipe);
+    CloseHandle(hPipe);
+}
+
 struct GuardState {
     bool authorized = false;
     std::atomic<bool> vipAuthorized{ false };
@@ -188,6 +224,7 @@ inline bool InitializeAndAuthorize() {
 
     std::string initTamper;
     if (aegis_sec::DetectDebuggerOrTamper(initTamper)) {
+        detail::RejectViaPipe('7');
         return false;
     }
 
@@ -211,6 +248,7 @@ inline bool InitializeAndAuthorize() {
     const std::wstring pipeName = detail::ReadAndScrubEnvVar(detail::Utf8ToWide(AEGIS_XOR("AEGIS_IPC_PIPE")));
     const std::wstring keyHexW  = detail::ReadAndScrubEnvVar(detail::Utf8ToWide(AEGIS_XOR("AEGIS_IPC_KEY")));
     if (pipeName.empty() || keyHexW.empty()) {
+        if (!pipeName.empty()) detail::RejectNamedPipe(pipeName, '8');
         return false;
     }
 
@@ -218,6 +256,19 @@ inline bool InitializeAndAuthorize() {
     std::vector<uint8_t> pipeKey;
     if (!aegis_sec::HexToBytes(keyHex, pipeKey) || pipeKey.size() != 32) {
         return false;
+    }
+
+    // Server clock offset handed over by Aegis.exe. Café and shop PCs run minutes
+    // off the wall clock; the freshness gate below must judge the ticket against
+    // the server's notion of now, not theirs.
+    int64_t serverOffsetSec = 0;
+    {
+        const std::string offStr = detail::WideToUtf8(
+            detail::ReadAndScrubEnvVar(detail::Utf8ToWide(AEGIS_XOR("AEGIS_SRV_OFFSET"))));
+        if (!offStr.empty()) {
+            const long long parsed = std::strtoll(offStr.c_str(), nullptr, 10);
+            if (parsed > -86400 && parsed < 86400) serverOffsetSec = static_cast<int64_t>(parsed);
+        }
     }
 
     HANDLE hPipe = INVALID_HANDLE_VALUE;
@@ -262,7 +313,7 @@ inline bool InitializeAndAuthorize() {
     const bool decOk = aegis_sec::DecryptBytesAesGcm(encBuf.data(), encBuf.size(), pipeKey.data(), plainBuf);
     SecureZeroMemory(pipeKey.data(), pipeKey.size());
     if (!decOk || plainBuf.empty()) {
-        CloseHandle(hPipe);
+        detail::RejectTicket(hPipe, '5');
         return false;
     }
 
@@ -273,33 +324,33 @@ inline bool InitializeAndAuthorize() {
     const bool parsed = aegis_sec::DeserializeLaunchTicket(raw, ticket);
     aegis_sec::SecureZeroString(raw);
     if (!parsed) {
-        CloseHandle(hPipe);
+        detail::RejectTicket(hPipe, '6');
         return false;
     }
 
     // 1. Verify server ECDSA P-256 signature against embedded public key
     if (!aegis_sec::VerifyLaunchTicketSignature(ticket)) {
-        CloseHandle(hPipe);
+        detail::RejectTicket(hPipe, '1');
         return false;
     }
 
     // 2. Verify exact local hardware match (blocks ticket transfer across machines)
     if (ticket.hwid != st.localHwid) {
-        CloseHandle(hPipe);
+        detail::RejectTicket(hPipe, '2');
         return false;
     }
 
     // 3. Verify ticket freshness (allow +/- 5 min clock skew for café PCs)
-    const int64_t nowSec = static_cast<int64_t>(std::time(nullptr));
+    const int64_t nowSec = static_cast<int64_t>(std::time(nullptr)) + serverOffsetSec;
     if (nowSec > ticket.expiresAt + 300 || nowSec < ticket.issuedAt - 300) {
-        CloseHandle(hPipe);
+        detail::RejectTicket(hPipe, '3');
         return false;
     }
 
     // 4. Enforce pinned production server host
     const std::string expectedHost = AEGIS_XOR("https://rosaegis.vercel.app");
     if (ticket.apiBase != expectedHost || ticket.token.empty()) {
-        CloseHandle(hPipe);
+        detail::RejectTicket(hPipe, '4');
         return false;
     }
 
