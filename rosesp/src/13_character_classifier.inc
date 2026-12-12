@@ -185,12 +185,24 @@ bool LooksLikeCharacter(const Entity& e)
     auto it = g_tracks.find(e.id);
     if (it != g_tracks.end() && it->second.mounted)
         return false;
+
+    // A body whose height has not been read yet has no class signal at all.
+    // Facing alone is not enough: every static prop in the world carries a
+    // prefab rotation, and any prop authored off-axis passes YawIsPlayerLike.
+    // That is where boxes with nobody under them came from - the unread height
+    // used to fall straight through to the yaw vote. Real movement is the only
+    // thing a pre-stream player and a crate cannot share, so unread height now
+    // needs travel; a player who has not streamed in has not moved either, and
+    // the model check above already caught every player archetype.
+    if (!(e.bodyHeight > 0.5f))
+        return it != g_tracks.end() && it->second.moved;
+
     if (YawIsPlayerLike(e.yaw))
         return true;
     return it != g_tracks.end() && it->second.moved;
 }
 
-void UpdateClassifier(const EntityList& entities, uint32_t localId)
+void UpdateClassifier(EntityList& entities, uint32_t localId)
 {
     const ULONGLONG now = GetTickCount64();
 
@@ -260,6 +272,12 @@ void UpdateClassifier(const EntityList& entities, uint32_t localId)
         std::memcpy(t.last, e.pos, sizeof(t.last));
     }
 
+    // The per-entity cache is filled by whoever asks first. Nothing may be
+    // cached across the track update above, so it is dropped here once the
+    // tracks are current and the count below is the first fresh read.
+    for (auto& e : entities.items)
+        e.charFlag = -1;
+
     g_characterCount = 0;
     for (const auto& e : entities.items)
         if (LooksLikeCharacter(e))
@@ -279,7 +297,11 @@ bool IsCharacter(const Entity& e, uint32_t localId)
 {
     if (localId && e.id == localId)
         return true;
-    return LooksLikeCharacter(e);
+    if (e.charFlag >= 0)
+        return e.charFlag != 0;
+    const bool isCharacter = LooksLikeCharacter(e);
+    e.charFlag = isCharacter ? 1 : 0;
+    return isCharacter;
 }
 
 // Same test without an entity in hand, for the local-player pick, which has to

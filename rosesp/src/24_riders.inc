@@ -214,6 +214,10 @@ void ResolveRiders(EntityList& entities, const Camera& cam, uint32_t localId,
         // overwrite it. It is the only independent witness of the attachment.
         const float pawnPos[3] = { e.pos[0], e.pos[1], e.pos[2] };
 
+        const auto prevLatchIt = g_seatLatch.find(e.id);
+        const bool wasLatched =
+            (prevLatchIt != g_seatLatch.end() && prevLatchIt->second.seatMs != 0);
+
         int vehSlot = -1;
         if (e.vehicleEntId != 0) {
             auto it = vehById.find(e.vehicleEntId);
@@ -222,6 +226,25 @@ void ResolveRiders(EntityList& entities, const Camera& cam, uint32_t localId,
         }
         if (vehSlot < 0 && e.dictInVehicle && !vehicleIdx.empty()) {
             vehSlot = findNearestVehicle(pawnPos);
+        }
+        // Latch continuation. The pawn's own record is not the only witness:
+        // once this pawn has been proven in a seat, that vehicle is still the
+        // right one while the pawn has not moved off the point where the proof
+        // was taken. A remote avatar whose dict drops vehicleEntID, or a frozen
+        // seated pawn that drifts past the 16u proximity gate below, used to
+        // drop here - and the box stayed at the boarding point while the car
+        // drove away. Release paths stay ahead of this: a real exit clears the
+        // latch before the next frame asks for it.
+        if (vehSlot < 0 && wasLatched) {
+            const SeatLatch& pl = prevLatchIt->second;
+            const float lx = pawnPos[0] - pl.pawnAt[0];
+            const float ly = pawnPos[1] - pl.pawnAt[1];
+            const float lz = pawnPos[2] - pl.pawnAt[2];
+            if (lx * lx + ly * ly + lz * lz <= kSeatLatchR2) {
+                auto it = vehById.find(pl.vehId);
+                if (it != vehById.end())
+                    vehSlot = static_cast<int>(it->second);
+            }
         }
         if (vehSlot < 0 && !vehicleIdx.empty()) {
             const bool isMon = e.model.rfind("mon", 0) == 0;
@@ -243,10 +266,6 @@ void ResolveRiders(EntityList& entities, const Camera& cam, uint32_t localId,
             }
         }
 
-        const auto prevLatchIt = g_seatLatch.find(e.id);
-        const bool wasLatched =
-            (prevLatchIt != g_seatLatch.end() && prevLatchIt->second.seatMs != 0);
-
         if (vehSlot < 0) {
             if (wasLatched)
                 g_poseHoldCache.erase(e.id);
@@ -258,48 +277,17 @@ void ResolveRiders(EntityList& entities, const Camera& cam, uint32_t localId,
 
         // Ground-truth on-foot exit checks (beat lingering Python dict flags so
         // an enemy who exits a vehicle NEVER gets left behind / welded to the car):
-        //   1. A live humanoid skeletal rig stands right at pawnPos outside the cabin.
-        //   2. pawnPos is outside the tight cabin and moving independently of the vehicle.
+        //   1. pawnPos is moving independently of the vehicle while off any seat.
+        //   2. A live humanoid skeletal rig stands right at pawnPos outside the cabin.
         const float vdx = pawnPos[0] - v.pos[0];
         const float vdy = pawnPos[1] - v.pos[1];
         const float vdz = pawnPos[2] - v.pos[2];
         const float pawnToVehH2 = vdx * vdx + vdz * vdz;
 
-        bool provenOnFoot = false;
-        if (pawnToVehH2 > 14.5f * 14.5f) {
-            for (const auto& fs : g_frameSkeletons) {
-                const float pdx = fs.origin[0] - pawnPos[0];
-                const float pdy = fs.origin[1] - pawnPos[1];
-                const float pdz = fs.origin[2] - pawnPos[2];
-                if (pdx * pdx + pdz * pdz <= 10.0f * 10.0f && std::fabs(pdy) <= 16.0f) {
-                    const float rvx = fs.origin[0] - v.pos[0];
-                    const float rvz = fs.origin[2] - v.pos[2];
-                    if (rvx * rvx + rvz * rvz > 15.5f * 15.5f) {
-                        provenOnFoot = true;
-                        break;
-                    }
-                }
-            }
-            if (!provenOnFoot && prevLatchIt != g_seatLatch.end() &&
-                prevLatchIt->second.hasPrev && prevLatchIt->second.vehId == v.id) {
-                const float dpx = pawnPos[0] - prevLatchIt->second.prevPawnPos[0];
-                const float dpz = pawnPos[2] - prevLatchIt->second.prevPawnPos[2];
-                const float dvx = v.pos[0]   - prevLatchIt->second.prevVehPos[0];
-                const float dvz = v.pos[2]   - prevLatchIt->second.prevVehPos[2];
-                const float pawnStep2 = dpx * dpx + dpz * dpz;
-                const float relStep2  = (dpx - dvx) * (dpx - dvx) + (dpz - dvz) * (dpz - dvz);
-                if (pawnStep2 > 0.45f * 0.45f && relStep2 > 0.45f * 0.45f)
-                    provenOnFoot = true;
-            }
-        }
-
-        if (provenOnFoot) {
-            if (wasLatched)
-                g_poseHoldCache.erase(e.id);
-            g_seatLatch.erase(e.id);
-            continue;
-        }
-
+        // Where the pawn reads against the seat right now, computed before the
+        // exit tests. A seated body that follows the seat swings around the car
+        // root through every turn, so "moved relative to the vehicle" only
+        // means an exit while the pawn is not at any seat.
         uint8_t seat = e.seatIndex;
         if (seat == 0 && vehSeatCursor.count(v.id))
             seat = vehSeatCursor[v.id];
@@ -315,6 +303,52 @@ void ResolveRiders(EntityList& entities, const Camera& cam, uint32_t localId,
                 ComputeVehicleSeatPos(v, static_cast<uint8_t>((seat + alt) & 3u), altPos);
                 atSeat = seatHoldsPawn(altPos, pawnPos);
             }
+        }
+
+        bool provenOnFoot = false;
+
+        // Independent motion is the exit witness at any range while the pawn is
+        // not at a seat: a player who climbs out beside the door moves relative
+        // to the car from the first step. This test used to live inside the
+        // 1.45 m distance gate, so an enemy who stepped out next to the vehicle
+        // stayed pinned to its seat until he had already walked clear of it.
+        if (!atSeat && prevLatchIt != g_seatLatch.end() &&
+            prevLatchIt->second.hasPrev && prevLatchIt->second.vehId == v.id) {
+            const float dpx = pawnPos[0] - prevLatchIt->second.prevPawnPos[0];
+            const float dpz = pawnPos[2] - prevLatchIt->second.prevPawnPos[2];
+            const float dvx = v.pos[0]   - prevLatchIt->second.prevVehPos[0];
+            const float dvz = v.pos[2]   - prevLatchIt->second.prevVehPos[2];
+            const float pawnStep2 = dpx * dpx + dpz * dpz;
+            const float relStep2  = (dpx - dvx) * (dpx - dvx) + (dpz - dvz) * (dpz - dvz);
+            if (pawnStep2 > 0.45f * 0.45f && relStep2 > 0.45f * 0.45f)
+                provenOnFoot = true;
+        }
+
+        // A live humanoid rig standing at the pawn's own point, itself clear of
+        // the vehicle, is the body drawn there: he is on foot. Only meaningful
+        // once the pawn is outside the cabin, or a seated pawn at the boarding
+        // point would be matched against his own rig.
+        if (!provenOnFoot && pawnToVehH2 > 14.5f * 14.5f) {
+            for (const auto& fs : g_frameSkeletons) {
+                const float pdx = fs.origin[0] - pawnPos[0];
+                const float pdy = fs.origin[1] - pawnPos[1];
+                const float pdz = fs.origin[2] - pawnPos[2];
+                if (pdx * pdx + pdz * pdz <= 10.0f * 10.0f && std::fabs(pdy) <= 16.0f) {
+                    const float rvx = fs.origin[0] - v.pos[0];
+                    const float rvz = fs.origin[2] - v.pos[2];
+                    if (rvx * rvx + rvz * rvz > 15.5f * 15.5f) {
+                        provenOnFoot = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        if (provenOnFoot) {
+            if (wasLatched)
+                g_poseHoldCache.erase(e.id);
+            g_seatLatch.erase(e.id);
+            continue;
         }
 
         // Strict cabin volume: tight 14.5u (1.45m) when parked so a player
@@ -338,6 +372,7 @@ void ResolveRiders(EntityList& entities, const Camera& cam, uint32_t localId,
             std::memcpy(sl.pawnAt, pawnPos, sizeof(sl.pawnAt));
             std::memcpy(sl.vehAt, v.pos, sizeof(sl.vehAt));
         }
+        sl.seenMs = nowMs;
         if (liveSeat) {
             sl.seatMs = nowMs;
             std::memcpy(sl.pawnAt, pawnPos, sizeof(sl.pawnAt));
@@ -351,7 +386,7 @@ void ResolveRiders(EntityList& entities, const Camera& cam, uint32_t localId,
         // at a seat earlier in this ride and froze at the boarding point while
         // this vehicle is still actively carrying a rider (moving or rig in cabin).
         bool seated = liveSeat;
-        if (!seated && sl.seatMs != 0 && (e.dictInVehicleStrict || e.seatSocket)) {
+        if (!seated && sl.seatMs != 0) {
             const float px = pawnPos[0] - sl.pawnAt[0];
             const float py = pawnPos[1] - sl.pawnAt[1];
             const float pz = pawnPos[2] - sl.pawnAt[2];
@@ -361,18 +396,33 @@ void ResolveRiders(EntityList& entities, const Camera& cam, uint32_t localId,
             const bool pawnFrozen = (px * px + py * py + pz * pz) <= kSeatPawnStill2;
             const bool vehicleMoved = (mx * mx + my * my + mz * mz) > kSeatVehMoved2;
             bool rigInCabin = false;
-            if (pawnFrozen && vehicleMoved && !vehFast) {
+            bool rigAtPawn = false;
+            if (pawnFrozen && vehicleMoved) {
                 for (const auto& fs : g_frameSkeletons) {
                     const float rdx = fs.origin[0] - v.pos[0];
                     const float rdy = fs.origin[1] - v.pos[1];
                     const float rdz = fs.origin[2] - v.pos[2];
-                    if (rdx * rdx + rdz * rdz <= 16.0f * 16.0f && std::fabs(rdy) <= 22.0f) {
+                    if (rdx * rdx + rdz * rdz <= 16.0f * 16.0f && std::fabs(rdy) <= 22.0f)
                         rigInCabin = true;
-                        break;
-                    }
+                    // Same rig, two questions. Near the frozen pawn and clear of
+                    // the cabin: the body is rendered at the pawn, so he is out.
+                    const float pdx = fs.origin[0] - pawnPos[0];
+                    const float pdy = fs.origin[1] - pawnPos[1];
+                    const float pdz = fs.origin[2] - pawnPos[2];
+                    if (pdx * pdx + pdz * pdz <= 10.0f * 10.0f && std::fabs(pdy) <= 16.0f &&
+                        rdx * rdx + rdz * rdz > 15.5f * 15.5f)
+                        rigAtPawn = true;
                 }
             }
-            seated = pawnFrozen && vehicleMoved && (vehFast || rigInCabin);
+            // The Python dict is one witness, not the only one. A remote
+            // avatar whose vehicleEntID/inVehicle read misses for a frame used
+            // to drop the seat right here, and the box stayed at the boarding
+            // point while the car drove off. A frozen pawn that has no rig
+            // rendered at its own point, in a vehicle that demonstrably moved
+            // away from it, is the same seated body the dict describes.
+            const bool claimsVehicle = (e.dictInVehicleStrict || e.seatSocket);
+            seated = pawnFrozen && vehicleMoved && !rigAtPawn &&
+                     (vehFast || rigInCabin || claimsVehicle);
         }
 
         if (!seated) {
@@ -589,6 +639,13 @@ void ResolveRiders(EntityList& entities, const Camera& cam, uint32_t localId,
         // (tight 14.5u radius so bystanders outside the door never trigger a ghost rider).
         int bestSynRig = -1;
         float bestSynD2 = 14.5f * 14.5f;
+        // Presence radius: an unmatched rig in or around the hull, used only as
+        // proof that somebody is riding. Wider than the binding radius because
+        // the rig origin is the character's feet, which sits well off the
+        // vehicle root inside a cabin; the tight radius is still what binds the
+        // pose, this one only decides whether a rider may exist at all.
+        constexpr float kRigNearR2 = 45.0f * 45.0f;
+        constexpr float kRigNearUp = 32.0f;
         for (size_t si = 0; si < g_frameSkeletons.size(); ++si) {
             if (g_frameSkeletons[si].matched)
                 continue;
@@ -600,6 +657,8 @@ void ResolveRiders(EntityList& entities, const Camera& cam, uint32_t localId,
                 bestSynD2 = d2;
                 bestSynRig = static_cast<int>(si);
             }
+            if (d2 < kRigNearR2 && std::fabs(rdy) <= kRigNearUp)
+                st.rigNearAt = nowMs;
         }
 
         // A character was resolved inside this vehicle a moment ago and is not
@@ -607,11 +666,22 @@ void ResolveRiders(EntityList& entities, const Camera& cam, uint32_t localId,
         if (st.coveredAt != 0 && nowMs - st.coveredAt <= kRiderHoldMs && bestSynRig < 0)
             continue;
 
+        // The box needs a body. Without this test any vehicle that kept rolling
+        // with no replicated occupant held a placeholder pinned to its seat for
+        // as long as it moved - a box sliding with the car and nobody under it,
+        // which is the phantom indicator people actually notice. The bridge
+        // window covers the frames a real rider's rig spends streaming in, so
+        // coverage is unchanged for a car that has somebody in it.
+        constexpr ULONGLONG kRigBridgeMs = 700;
+        const bool rigPresent =
+            (bestSynRig >= 0) ||
+            (st.rigNearAt != 0 && nowMs - st.rigNearAt <= kRigBridgeMs);
+
         // Drop synthetic rider immediately (within 600 ms) once a vehicle stops
         // moving and has no humanoid rig inside, so empty parked cars NEVER hold
         // a stuck ghost box.
         constexpr ULONGLONG kSynthStopClearMs = 600;
-        if (bestSynRig < 0 && (!st.active || nowMs - st.lastActiveAt > kSynthStopClearMs)) {
+        if (!rigPresent || !st.active || nowMs - st.lastActiveAt > kSynthStopClearMs) {
             st.active = false;
             continue;
         }
@@ -627,6 +697,9 @@ void ResolveRiders(EntityList& entities, const Camera& cam, uint32_t localId,
         rider.hasHpField = false;
         rider.hp = 0;
         rider.maxHp = 0;
+        // Fresh entity: the per-frame classifier cache belongs to the vehicle it
+        // was copied from and must not travel with the box.
+        rider.charFlag = -1;
         ComputeVehicleSeatPos(v, 0, rider.pos);
 
         bool boundRealRig = false;

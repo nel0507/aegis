@@ -99,6 +99,22 @@ struct Settings {
     float aimProjSpeed = 8000.0f;  // world units/sec (~800 m/s rifle round)
     bool aimRcs = false;           // subtract live camera recoil/punch angle
     float aimRcsStrength = 1.0f;   // recoil compensation multiplier
+    // Standalone recoil compensation. Independent of the aimbot: it runs on
+    // the fire button alone, needs no target, and stands down on frames the
+    // aimbot or telekill is steering. Strength is the counts-per-degree scale
+    // (1.0 = the projection's own 1:1 conversion).
+    bool  noRecoil = false;
+    float noRecoilStrength = 1.0f;
+    // Skin changer (VIP Plan only). Repaints an archetype descriptor locally:
+    // 0 rewrites the model name inside the descriptor (shared by every instance,
+    // so a ground weapon keeps the skin after pickup), 1 points a single body at
+    // another descriptor. Names are picked from the live palette, so a value that
+    // survives a restart still resolves to nothing until the game streams it.
+    bool  skinChanger = false;
+    int   skinMode = 0;            // 0 = name rewrite, 1 = pointer swap
+    int   skinScope = 0;           // 0 = characters, 1 = props & vehicles, 2 = all
+    char  skinSource[64] = "";     // archetype model name being replaced
+    char  skinTarget[64] = "";     // model name to draw instead
     bool showFov = false;          // draw projected FOV cone circle (OFF by default)
     float fovColor[4] = { 1.00f, 0.35f, 0.35f, 0.85f };
     float aimLead = 0.00f;         // legacy config field (superseded by aimProjSpeed)

@@ -50,6 +50,8 @@ bool SaveConfigToPath(const Settings& s, const std::string& path)
     std::fprintf(f, "aim_proj_speed %.1f\n", static_cast<double>(s.aimProjSpeed));
     std::fprintf(f, "aim_rcs %d\n", s.aimRcs ? 1 : 0);
     std::fprintf(f, "aim_rcs_strength %.3f\n", static_cast<double>(s.aimRcsStrength));
+    std::fprintf(f, "no_recoil %d\n", s.noRecoil ? 1 : 0);
+    std::fprintf(f, "no_recoil_strength %.3f\n", static_cast<double>(s.noRecoilStrength));
     std::fprintf(f, "show_fov %d\n", s.showFov ? 1 : 0);
     std::fprintf(f, "fov_color %.3f %.3f %.3f\n",
                  s.fovColor[0], s.fovColor[1], s.fovColor[2]);
@@ -152,6 +154,14 @@ bool SaveConfigToPath(const Settings& s, const std::string& path)
     std::fprintf(f, "telekill_behind_dist %.2f\n", static_cast<double>(s.telekillBehindDist));
     std::fprintf(f, "telekill_height %.2f\n", static_cast<double>(s.telekillHeight));
     std::fprintf(f, "telekill_max_range %.1f\n", static_cast<double>(s.telekillMaxRange));
+    std::fprintf(f, "skin_changer %d\n", (aegis_guard::IsVipPlan() && s.skinChanger) ? 1 : 0);
+    std::fprintf(f, "skin_mode %d\n", s.skinMode);
+    std::fprintf(f, "skin_scope %d\n", s.skinScope);
+    // A blank name is written as a single dash: an empty value leaves the line
+    // with no token, and the reader's next fscanf would take the following key
+    // as this one's value.
+    std::fprintf(f, "skin_source %s\n", s.skinSource[0] ? s.skinSource : "-");
+    std::fprintf(f, "skin_target %s\n", s.skinTarget[0] ? s.skinTarget : "-");
     std::fprintf(f, "screenshot_include_menu %d\n", s.screenshotIncludeMenu ? 1 : 0);
     std::fprintf(f, "show_watermark %d\n", s.showWatermark ? 1 : 0);
     std::fprintf(f, "stream_proof %d\n", s.streamProof ? 1 : 0);
@@ -529,6 +539,8 @@ void ApplyConfigPreset(Settings& s, int preset, bool preserveBindsAndFriends = t
     }
     if (!FeatureAllowed(kFeatTelekill))
         s.telekillEnabled = false;
+    if (!FeatureAllowed(kFeatSkinChanger))
+        s.skinChanger = false;
 }
 
 bool LoadConfigFromPath(Settings& s, const std::string& path, bool createDefaultIfMissing)
@@ -562,6 +574,46 @@ bool LoadConfigFromPath(Settings& s, const std::string& path, bool createDefault
             if (std::fscanf(f, "%d", &v) == 1) {
                 s.activeConfigPreset = (std::max)(0, (std::min)(4, v));
                 sawConfigPreset = true;
+            }
+            continue;
+        }
+        if (std::strcmp(key, "no_recoil") == 0) {
+            int v = 0;
+            if (std::fscanf(f, "%d", &v) == 1) s.noRecoil = v != 0;
+            continue;
+        }
+        if (std::strcmp(key, "no_recoil_strength") == 0) {
+            double v = 0;
+            if (std::fscanf(f, "%lf", &v) == 1)
+                s.noRecoilStrength = (std::max)(0.0f, (std::min)(2.5f, static_cast<float>(v)));
+            continue;
+        }
+        if (std::strncmp(key, "skin_", 5) == 0) {
+            if (std::strcmp(key, "skin_changer") == 0) {
+                int v = 0;
+                if (std::fscanf(f, "%d", &v) == 1)
+                    s.skinChanger = (v != 0) && aegis_guard::IsVipPlan();
+            } else if (std::strcmp(key, "skin_mode") == 0) {
+                int v = 0;
+                if (std::fscanf(f, "%d", &v) == 1)
+                    s.skinMode = (std::max)(0, (std::min)(1, v));
+            } else if (std::strcmp(key, "skin_scope") == 0) {
+                int v = 0;
+                if (std::fscanf(f, "%d", &v) == 1)
+                    s.skinScope = (std::max)(0, (std::min)(2, v));
+            } else if (std::strcmp(key, "skin_source") == 0 ||
+                       std::strcmp(key, "skin_target") == 0) {
+                char name[64]{};
+                if (std::fscanf(f, "%63s", name) == 1) {
+                    if (std::strcmp(name, "-") == 0)
+                        name[0] = '\0';
+                    char* dst = (key[5] == 's') ? s.skinSource : s.skinTarget;
+                    std::memcpy(dst, name, sizeof(s.skinSource));
+                    dst[sizeof(s.skinSource) - 1] = '\0';
+                }
+            } else {
+                char rest[256]{};
+                std::fgets(rest, sizeof(rest), f);
             }
             continue;
         }
@@ -1257,6 +1309,8 @@ bool LoadConfigFromPath(Settings& s, const std::string& path, bool createDefault
     }
     if (!FeatureAllowed(kFeatTelekill))
         s.telekillEnabled = false;
+    if (!FeatureAllowed(kFeatSkinChanger))
+        s.skinChanger = false;
     return true;
 }
 

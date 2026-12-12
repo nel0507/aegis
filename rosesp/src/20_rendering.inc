@@ -624,6 +624,11 @@ struct VehRiderState {
     // player who just climbed out does not come straight back as a synthetic
     // ghost rider sitting in the seat he left.
     ULONGLONG coveredAt = 0;
+    // Last frame an unmatched humanoid rig stood in or around the hull. A
+    // synthetic rider is a guess that somebody is in the car, and this is the
+    // only witness that can back the guess: it survives the couple of frames a
+    // rig spends streaming, and it never fires for a car nobody is sitting in.
+    ULONGLONG rigNearAt = 0;
 };
 
 std::unordered_map<uint32_t, VehRiderState> g_vehRiders;
@@ -632,9 +637,16 @@ std::unordered_map<uint32_t, VehRiderState> g_vehRiders;
 // actually sitting in, and where both of them were at that moment. The vehicle
 // id in the pawn's dict is not enough on its own - it survives the ride - so
 // the attachment is only honoured while this record backs it up.
+//
+// seatMs is the last frame the pawn was proven AT a seat. seenMs is the last
+// frame the latch was honoured at all (seated proof or frozen-rider
+// continuation), and it is what the cache pruner uses: a rider frozen at the
+// boarding point never refreshes seatMs, so the old 30 s prune dropped his
+// latch mid-drive and his box stayed at the entry point while the car left.
 struct SeatLatch {
     uint32_t  vehId = 0;
     ULONGLONG seatMs = 0;          // last frame the pawn was proven at a seat
+    ULONGLONG seenMs = 0;          // last frame this latch was honoured
     float     pawnAt[3]{};         // pawn origin when the latch was refreshed
     float     vehAt[3]{};          // vehicle origin at the same moment
     float     prevPawnPos[3]{};    // previous frame raw pawn origin (independent exit test)

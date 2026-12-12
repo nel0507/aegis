@@ -10,7 +10,7 @@
 //
 //   Standard  Aimbot, Silent Aim, Player ESP, HUD & Radar, Players & Squad,
 //             Color Theme, Healer Speed, Settings, Configs
-//   VIP       all of the above plus Fast Drop and Telekill
+//   VIP       all of the above plus Fast Drop, Telekill and Skin Changer
 //
 // Locked features are refused three times over: the tabs are not drawn, the
 // toggles are cleared on every frame by EnforcePlanLocks(), and the hotkey is
@@ -28,12 +28,13 @@ enum AegisFeature : int {
     kFeatStreamProof,
     kFeatConfigs,
     kFeatFastDrop,
-    kFeatTelekill
+    kFeatTelekill,
+    kFeatSkinChanger
 };
 
-// The two the Standard plan does not include.
+// The three the Standard plan does not include.
 inline bool IsVipOnlyFeature(AegisFeature f) {
-    return f == kFeatFastDrop || f == kFeatTelekill;
+    return f == kFeatFastDrop || f == kFeatTelekill || f == kFeatSkinChanger;
 }
 
 inline bool FeatureAllowed(AegisFeature f) {

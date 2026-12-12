@@ -996,13 +996,15 @@ void RenderFrame(Overlay& ov, Settings& settings, const Camera& cam,
                 // heartbeat picks up - can leave the menu parked on a tab the
                 // account no longer owns. Move it before the rail is built so
                 // the highlight never lands on a lock.
-                if (!isVipPlan && (nl::g_state.tab == 7 || nl::g_state.tab == 10)) {
+                if (!isVipPlan && (nl::g_state.tab == 7 || nl::g_state.tab == 10 ||
+                                   nl::g_state.tab == 11)) {
                     nl::g_state.tab = 0;
                     nl::g_state.subRailPrimed = false;
                 }
 
                 const bool combatTab = (nl::g_state.tab == 0 || nl::g_state.tab == 1 || nl::g_state.tab == 10);
-                const bool visualTab = (nl::g_state.tab >= 2 && nl::g_state.tab <= 5);
+                const bool visualTab = ((nl::g_state.tab >= 2 && nl::g_state.tab <= 5) ||
+                                        nl::g_state.tab == 11);
                 const bool moveTab   = (nl::g_state.tab == 7 || nl::g_state.tab == 8);
                 const bool systemTab = (nl::g_state.tab == 6 || nl::g_state.tab == 9);
 
@@ -1061,6 +1063,15 @@ void RenderFrame(Overlay& ov, Settings& settings, const Camera& cam,
                     nl::g_state.anim = 0.0f;
                     if (!visualTab) nl::g_state.subRailPrimed = false;
                 }
+                if (isVipPlan) {
+                    if (nl::Tab(NL_ICON_PALETTE, "Skin Changer", nl::g_state.tab == 11,
+                                settings.skinChanger)
+                        && nl::g_state.tab != 11) {
+                        nl::g_state.tab = 11;
+                        nl::g_state.anim = 0.0f;
+                        if (!visualTab) nl::g_state.subRailPrimed = false;
+                    }
+                }
 
                 ImGui::Spacing();
 
@@ -1115,7 +1126,9 @@ void RenderFrame(Overlay& ov, Settings& settings, const Camera& cam,
             ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(0.0f, 0.0f));
             ImGui::SetCursorPos(ImVec2(322.0f, 17.0f));
             const bool planVip = aegis_guard::IsVipPlan();
-            const float subBarW = (nl::g_state.tab >= 2 && nl::g_state.tab <= 5) ? 356.0f
+            const bool visualRail = ((nl::g_state.tab >= 2 && nl::g_state.tab <= 5) ||
+                                     nl::g_state.tab == 11);
+            const float subBarW = visualRail ? (planVip ? 445.0f : 356.0f)
                                 : (nl::g_state.tab == 0 || nl::g_state.tab == 1 || nl::g_state.tab == 10)
                                       ? (planVip ? 316.0f : 212.0f)
                                 : 248.0f;
@@ -1152,19 +1165,22 @@ void RenderFrame(Overlay& ov, Settings& settings, const Camera& cam,
                             nl::g_state.anim = 0.0f;
                         }
                     }
-                } else if (nl::g_state.tab >= 2 && nl::g_state.tab <= 5) {
-                    const char* visNames[4] = { "Player ESP", "HUD & Radar", "Players", "Colors" };
-                    for (int i = 0; i < 4; ++i) {
-                        const int targetTab = 2 + i;
+                } else if ((nl::g_state.tab >= 2 && nl::g_state.tab <= 5) ||
+                           nl::g_state.tab == 11) {
+                    const char* visNames[5] = { "Player ESP", "HUD & Radar", "Players",
+                                                "Colors", "Skin" };
+                    const int visCount = planVip ? 5 : 4;
+                    for (int i = 0; i < visCount; ++i) {
+                        const int targetTab = (i == 4) ? 11 : (2 + i);
                         const ImDrawFlags rFlags = (i == 0) ? ImDrawFlags_RoundCornersLeft
-                                                 : (i == 3) ? ImDrawFlags_RoundCornersRight
-                                                            : ImDrawFlags_None;
-                        if (nl::Subtab(visNames[i], nl::g_state.tab == targetTab, 4, rFlags)
+                                                 : (i == visCount - 1) ? ImDrawFlags_RoundCornersRight
+                                                                       : ImDrawFlags_None;
+                        if (nl::Subtab(visNames[i], nl::g_state.tab == targetTab, visCount, rFlags)
                             && nl::g_state.tab != targetTab) {
                             nl::g_state.tab = targetTab;
                             nl::g_state.anim = 0.0f;
                         }
-                        if (i != 3)
+                        if (i != visCount - 1)
                             ImGui::SameLine();
                     }
                 } else if (nl::g_state.tab == 7 || nl::g_state.tab == 8) {
@@ -1354,6 +1370,16 @@ void RenderFrame(Overlay& ov, Settings& settings, const Camera& cam,
                                             "%.2f");
 
                         ImGui::EndDisabled();
+
+                        // Outside the block above on purpose: standalone no
+                        // recoil runs on the fire button alone, with the
+                        // aimbot switched off.
+                        nl::Separator();
+                        nl::Checkbox("No recoil (standalone)", &settings.noRecoil);
+                        if (settings.noRecoil)
+                            nl::SliderFloat("No-recoil strength", &settings.noRecoilStrength,
+                                            0.0f, 2.5f, "%.2f");
+
                     }
                     nl::EndGroupBox();
                     break;
@@ -1649,6 +1675,143 @@ void RenderFrame(Overlay& ov, Settings& settings, const Camera& cam,
                         }
 
                         ImGui::EndDisabled();
+                    }
+                    nl::EndGroupBox();
+                    break;
+                }
+
+                // ===========================================================
+                // Tab 11: VISUALS -> Skin Changer (VIP Plan Only)
+                // ===========================================================
+                case 11: {
+                    const bool isVip = aegis_guard::IsVipPlan();
+                    settings.skinChanger = settings.skinChanger && isVip;
+                    if (!isVip) {
+                        ResetSkinChanger(true);
+                        nl::GroupBox(NL_ICON_SHIELD_ALT " VIP Feature Locked", ImVec2(colW * 2.0f + ImGui::GetStyle().ItemSpacing.x, colH));
+                        {
+                            ImGui::Spacing();
+                            ImGui::TextColored(ImVec4(0.99f, 0.84f, 0.34f, 1.0f),
+                                               "SKIN CHANGER REQUIRES THE VIP PLAN");
+                            ImGui::Spacing();
+                            nl::Separator();
+                            ImGui::Spacing();
+                            ImGui::TextWrapped(
+                                "Your active license is on the Standard Plan, which includes:");
+                            ImGui::Spacing();
+                            ImGui::BulletText("Aimbot & Silent Aim");
+                            ImGui::BulletText("Player / Vehicle ESP & 2D Radar");
+                            ImGui::BulletText("Healer Speed");
+                            ImGui::BulletText("Stream Proof Overlay");
+                            ImGui::Spacing();
+                            ImGui::TextDisabled(
+                                "Fast Drop, Telekill and the Skin Changer are VIP only. "
+                                "Upgrade the account license to unlock them.");
+                        }
+                        nl::EndGroupBox();
+                        break;
+                    }
+
+                    nl::GroupBox(NL_ICON_PALETTE " Skin Changer (VIP)", ImVec2(colW, colH));
+                    {
+                        if (nl::Checkbox("Enable Skin Changer", &settings.skinChanger)) {
+                            if (!settings.skinChanger)
+                                ResetSkinChanger(true);
+                            SaveConfig(settings);
+                        }
+
+                        {
+                            const char* skinModeNames[] = { "Name rewrite (per archetype)",
+                                                            "Pointer swap (per body)" };
+                            int sm = settings.skinMode;
+                            if (nl::Combo("Mode", &sm, skinModeNames, 2)) {
+                                settings.skinMode = sm;
+                                SaveConfig(settings);
+                            }
+                        }
+                        {
+                            const char* skinScopeNames[] = { "Characters",
+                                                             "Props & Vehicles",
+                                                             "Everything" };
+                            int sc = settings.skinScope;
+                            if (nl::Combo("Scope", &sc, skinScopeNames, 3)) {
+                                settings.skinScope = sc;
+                                SaveConfig(settings);
+                            }
+                        }
+
+                        nl::Separator();
+
+                        // The picker offers exactly what the game has streamed this
+                        // session. Typing a name from someone else's shop would be
+                        // an archetype this build of the game does not have, so
+                        // there is nothing to resolve it against.
+                        std::vector<const char*> skinModels;
+                        BuildSkinComboItems(settings.skinScope, skinModels);
+
+                        ImGui::BeginDisabled(!settings.skinChanger || skinModels.empty());
+                        {
+                            int srcSel = 0, dstSel = 0;
+                            for (size_t i = 0; i < skinModels.size(); ++i) {
+                                if (_stricmp(skinModels[i], settings.skinSource) == 0)
+                                    srcSel = static_cast<int>(i);
+                                if (_stricmp(skinModels[i], settings.skinTarget) == 0)
+                                    dstSel = static_cast<int>(i);
+                            }
+                            if (nl::Combo("Replace", &srcSel, skinModels.data(),
+                                          static_cast<int>(skinModels.size()))) {
+                                std::snprintf(settings.skinSource, sizeof(settings.skinSource),
+                                              "%s", skinModels[static_cast<size_t>(srcSel)]);
+                                SaveConfig(settings);
+                            }
+                            if (nl::Combo("With", &dstSel, skinModels.data(),
+                                          static_cast<int>(skinModels.size()))) {
+                                std::snprintf(settings.skinTarget, sizeof(settings.skinTarget),
+                                              "%s", skinModels[static_cast<size_t>(dstSel)]);
+                                SaveConfig(settings);
+                            }
+                        }
+                        ImGui::EndDisabled();
+
+                        if (!skinModels.empty()) {
+                            const int live = static_cast<int>(skinModels.size());
+                            ImGui::TextDisabled("%d models on the palette this session", live);
+                        } else {
+                            ImGui::TextDisabled("No models yet - load into a match.");
+                        }
+
+                        if (settings.skinSource[0] || settings.skinTarget[0]) {
+                            if (nl::Button(NL_ICON_TIMES " Clear pick",
+                                           ImVec2(ImGui::GetContentRegionAvail().x, 25.0f))) {
+                                settings.skinSource[0] = '\0';
+                                settings.skinTarget[0] = '\0';
+                                ResetSkinChanger(true);
+                                SaveConfig(settings);
+                            }
+                        }
+                    }
+                    nl::EndGroupBox();
+
+                    ImGui::SameLine();
+
+                    nl::GroupBox(NL_ICON_SLIDERS_H " Repaint State", ImVec2(colW, colH));
+                    {
+                        nl::SectionHeader("How it lands");
+                        ImGui::TextWrapped(
+                            "The descriptor is rewritten on this machine only. Position, velocity, "
+                            "capsule height and the network copy are untouched, so the server and "
+                            "every other player still see the real item.");
+                        ImGui::Spacing();
+                        nl::Separator();
+                        nl::SectionHeader("Live");
+                        ImGui::TextDisabled("%s", g_skinStatus);
+                        ImGui::Spacing();
+                        ImGui::TextDisabled(
+                            "Name rewrite is shared by every instance of the archetype, so a ground "
+                            "weapon repainted this way keeps the skin after pickup. Pointer swap is "
+                            "per body and only works inside one height class.");
+                        ImGui::Spacing();
+                        ImGui::TextDisabled("Palette: %zu archetypes", g_skinPalette.size());
                     }
                     nl::EndGroupBox();
                     break;

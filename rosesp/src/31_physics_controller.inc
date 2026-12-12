@@ -172,7 +172,13 @@ struct FastDropTelemetry {
 static_assert(sizeof(FastDropTelemetry) == 0x58, "");
 
 constexpr size_t   kFastDropStubStartOff = 0x0200;
-constexpr size_t   kFastDropPageSize     = 0x2000;
+// One page of room for every stub the controller emits. It was 0x2000 when the
+// page held four slots; the walk stub alone now carries Fast Speed base
+// ownership, the landing clamp and the canopy path, so the ceiling is doubled
+// rather than left close enough to the edge that a future slot silently drops
+// bytes at the emitter's bounds check. VirtualAllocEx rounds to 64 kB anyway,
+// so this costs nothing at runtime and the stale-page masks still resolve.
+constexpr size_t   kFastDropPageSize     = 0x4000;
 constexpr uint64_t kFastDropPageMagicV1  = 0x524F534644524F50ULL; // legacy 4-slot page
 constexpr uint64_t kFastDropPageMagicV2  = 0x524F534644525032ULL; // 5-slot Drop+Speed page
 constexpr uint64_t kFastDropPageMagicV3  = 0x524F534644525033ULL; // legacy slow-fall page
@@ -385,35 +391,69 @@ void EmitFastDropEncodeStore(SilentX64Emit& e, uint32_t valOff)
 }
 
 // Emits independent horizontal speed scaling on Character* in rbx, page in r10.
-// Reads unscaled walkDirection X (+0x13C) and Z (+0x144), snapshots them for
-// instant host-side updates/restores, and scales X/Z uniformly by moveSpeedMult
-// when moveSpeedArmed != 0 and horizontal speed^2 > moveSpeedMinSq.
+// Reads walkDirection X (+0x13C) and Z (+0x144), keeps the engine's own unscaled
+// vector as the base, and scales X/Z uniformly by moveSpeedMult when
+// moveSpeedArmed != 0 and base speed^2 > moveSpeedMinSq.
 // Leaves Y (+0x140), fallSpeed, gravity, and verticalVelocity completely untouched.
+//
+// Base ownership. walkDirection is a persistent field: the controller writes it
+// and the physics step reads it, and it is not rewritten every tick while the
+// player holds still. Snapshotting whatever sits in the field on every call made
+// the stored base drift onto our own scaled output, which is what made Healer
+// Speed misbehave at a standstill: the multiplier stacked when the engine
+// re-issued the same vector, and the last scaled vector stayed in the field when
+// the player stopped because nothing rewrote it. The base is therefore only
+// rebased when the field no longer holds the exact vector we wrote, and a
+// standstill hands the engine's own value back before clearing the applied flag.
 void EmitFastSpeedHorizBlock(SilentX64Emit& e)
 {
-    std::vector<size_t> skipScale;
-    std::vector<size_t> doneScale;
+    std::vector<size_t> rebaseJumps;
+    std::vector<size_t> keepBaseJumps;
+    std::vector<size_t> idleJumps;
+    std::vector<size_t> idleDoneJumps;
+    std::vector<size_t> doneJumps;
 
     e.lockIncR10(offsetof(FastDropSharedData, moveSpeedCalls));
 
-    e.movssLoad(0, 3, kCharWalkDirXOff);
-    e.movssLoad(1, 3, kCharWalkDirZOff);
-    e.movssStore(10, offsetof(FastDropSharedData, savedWalkX), 0);
-    e.movssStore(10, offsetof(FastDropSharedData, savedWalkZ), 1);
-    e.movssStore(10, offsetof(FastDropSharedData, lastOrigWalkX), 0);
-    e.movssStore(10, offsetof(FastDropSharedData, lastOrigWalkZ), 1);
+    // xmm4/xmm5 = what the engine currently holds, xmm0/xmm1 = working copies.
+    e.movssLoad(4, 3, kCharWalkDirXOff);
+    e.movssLoad(5, 3, kCharWalkDirZOff);
+    e.movaps(0, 4);
+    e.movaps(1, 5);
+
+    // Rebase only on a value we do not own: applied flag clear, or the field
+    // differs from the vector written last tick.
+    e.cmpDwordR10Zero(offsetof(FastDropSharedData, moveSpeedApplied));
+    e.jcc(0x84, rebaseJumps);
+    e.comissMem(4, 10, offsetof(FastDropSharedData, lastAppliedWalkX));
+    e.jcc(0x85, rebaseJumps);
+    e.jcc(0x8A, rebaseJumps);
+    e.comissMem(5, 10, offsetof(FastDropSharedData, lastAppliedWalkZ));
+    e.jcc(0x85, rebaseJumps);
+    e.jcc(0x8A, rebaseJumps);
+    e.jmp(keepBaseJumps);
+
+    e.bind(rebaseJumps);
+    e.movssStore(10, offsetof(FastDropSharedData, savedWalkX), 4);
+    e.movssStore(10, offsetof(FastDropSharedData, savedWalkZ), 5);
     e.movMemR10Imm32(offsetof(FastDropSharedData, hasSavedWalk), 1u);
+    e.bind(keepBaseJumps);
+
+    e.movssStore(10, offsetof(FastDropSharedData, lastOrigWalkX), 4);
+    e.movssStore(10, offsetof(FastDropSharedData, lastOrigWalkZ), 5);
 
     e.cmpDwordR10Zero(offsetof(FastDropSharedData, moveSpeedArmed));
-    e.jcc(0x84, skipScale);
+    e.jcc(0x84, idleJumps);
 
-    // Check horizSq = x*x + z*z > moveSpeedMinSq (skip idle zero vector)
+    // Idle test/scale run off the stored base, not the field.
+    e.movssLoad(0, 10, offsetof(FastDropSharedData, savedWalkX));
+    e.movssLoad(1, 10, offsetof(FastDropSharedData, savedWalkZ));
     e.movaps(2, 0); e.mulss(2, 2);
     e.movaps(3, 1); e.mulss(3, 3);
     e.addss(2, 3);
     e.comissMem(2, 10, offsetof(FastDropSharedData, moveSpeedMinSq));
-    e.jcc(0x86, skipScale); // jbe
-    e.jcc(0x8A, skipScale); // jp (NaN)
+    e.jcc(0x86, idleJumps); // jbe
+    e.jcc(0x8A, idleJumps); // jp (NaN)
 
     e.mulssMem(0, 10, offsetof(FastDropSharedData, moveSpeedMult));
     e.mulssMem(1, 10, offsetof(FastDropSharedData, moveSpeedMult));
@@ -425,27 +465,52 @@ void EmitFastSpeedHorizBlock(SilentX64Emit& e)
     e.movssStore(10, offsetof(FastDropSharedData, lastAppliedSpdZ), 1);
     e.movMemR10Imm32(offsetof(FastDropSharedData, moveSpeedApplied), 1u);
     e.lockIncR10(offsetof(FastDropSharedData, moveSpeedMods));
-    e.jmp(doneScale);
+    e.jmp(doneJumps);
 
-    e.bind(skipScale);
+    e.bind(idleJumps);
+    // Release a scaled vector the engine never rewrote (stop / standstill).
+    e.cmpDwordR10Zero(offsetof(FastDropSharedData, moveSpeedApplied));
+    e.jcc(0x84, idleDoneJumps);
+    e.cmpDwordR10Zero(offsetof(FastDropSharedData, hasSavedWalk));
+    e.jcc(0x84, idleDoneJumps);
+    e.comissMem(4, 10, offsetof(FastDropSharedData, lastAppliedWalkX));
+    e.jcc(0x85, idleDoneJumps);
+    e.jcc(0x8A, idleDoneJumps);
+    e.comissMem(5, 10, offsetof(FastDropSharedData, lastAppliedWalkZ));
+    e.jcc(0x85, idleDoneJumps);
+    e.jcc(0x8A, idleDoneJumps);
+    e.movssLoad(0, 10, offsetof(FastDropSharedData, savedWalkX));
+    e.movssLoad(1, 10, offsetof(FastDropSharedData, savedWalkZ));
+    e.movssStore(3, kCharWalkDirXOff, 0);
+    e.movssStore(3, kCharWalkDirZOff, 1);
     e.movssStore(10, offsetof(FastDropSharedData, lastAppliedWalkX), 0);
     e.movssStore(10, offsetof(FastDropSharedData, lastAppliedWalkZ), 1);
-    e.movssStore(10, offsetof(FastDropSharedData, lastAppliedSpdX), 0);
-    e.movssStore(10, offsetof(FastDropSharedData, lastAppliedSpdZ), 1);
+    e.lockIncR10(offsetof(FastDropSharedData, moveSpeedRestores));
+
+    e.bind(idleDoneJumps);
+    e.movssStore(10, offsetof(FastDropSharedData, lastAppliedSpdX), 4);
+    e.movssStore(10, offsetof(FastDropSharedData, lastAppliedSpdZ), 5);
     e.movMemR10Imm32(offsetof(FastDropSharedData, moveSpeedApplied), 0u);
 
-    e.bind(doneScale);
+    e.bind(doneJumps);
 }
 
 // Zero-slowdown No-Fall protection on Character* in rbx, page in r10.
-// Leaves fallSpeed (+0x70), gravity (+0xB0), verticalVelocity (+0x118), and
-// walkDir.y (+0x140) completely untouched so jumping and falling stay 100%
-// full normal speed. Instead:
-//   1. Raises m_onFallThreshold (+0xA8) to -99999.0f so m_onFallCallback never
-//      triggers the heavy-fall state on slopes/ledges/roofs.
+// Leaves fallSpeed (+0x70), gravity (+0xB0), verticalVelocity (+0x118),
+// walkDir.y (+0x140) and m_onFallThreshold (+0xA8) completely untouched so
+// jumping, falling and the engine's ground snap stay 100% normal speed and
+// normal behaviour. Instead:
+//   1. Never writes the fall threshold. The sentinel that used to live there
+//      (-99999.0f, gated on the onGround byte at +0x10A) is exactly what made
+//      Healer Speed hover: setWalkDirection is called from script before the
+//      physics step refreshes that byte, so the sentinel was still in the field
+//      while the player stood on the ground, and the fall state machine held the
+//      character above its own threshold for as long as he stayed there. Any
+//      sentinel left behind by an older page is handed back instead.
 //   2. Wraps m_onTouchGroundCallback (+0xD8) with our immortal PyCFunctionObject
 //      proxy which zeroes impactSpeed (args[0]->ob_fval = 0.0) before calling
 //      the real Python landing handler, keeping animations normal with 0 impact.
+//   3. Clears a pending negative impact velocity (+0x114) once grounded.
 // Restores both fields immediately when disabled or when Fast Drop arms.
 void EmitFastSpeedNoFallBlock(SilentX64Emit& e)
 {
@@ -458,21 +523,29 @@ void EmitFastSpeedNoFallBlock(SilentX64Emit& e)
     e.cmpDwordR10Zero(offsetof(FastDropSharedData, moveSpeedNoFall));
     e.jcc(0x84, restoreNoFall);
 
-    // 1. Suppress m_onFallThreshold (+0xA8) -> -99999.0f (snapshot original once)
+    // 1. m_onFallThreshold (+0xA8) belongs to the engine. Suppressing it parked
+    //    the fall state machine in its falling branch at a standstill, which is
+    //    the hover; the onGround byte this used to be gated on is refreshed by
+    //    the physics step, after script has already called setWalkDirection, so
+    //    the gate could not keep the sentinel out of a standing character. Heal
+    //    any value an older page wrote and leave the field alone from then on.
+    //    Fall damage is handled by the landing proxy and the impact clear below,
+    //    neither of which touches the state machine.
     {
-        std::vector<size_t> skipSnap;
-        e.cmpDwordR10Zero(offsetof(FastDropSharedData, hasSavedFallThresh));
-        e.jcc(0x85, skipSnap);
+        std::vector<size_t> noThreshApp;
         e.cmpDwordR10Zero(offsetof(FastDropSharedData, noFallThreshApp));
-        e.jcc(0x85, skipSnap);
-        e.movssLoad(0, 3, kCharOnFallThreshOff);
-        e.movssStore(10, offsetof(FastDropSharedData, savedFallThreshold), 0);
-        e.movMemR10Imm32(offsetof(FastDropSharedData, hasSavedFallThresh), 1u);
-        e.bind(skipSnap);
-
-        e.movssLoad(0, 10, offsetof(FastDropSharedData, noFallThresholdVal));
-        e.movssStore(3, kCharOnFallThreshOff, 0);
-        e.movMemR10Imm32(offsetof(FastDropSharedData, noFallThreshApp), 1u);
+        e.jcc(0x84, noThreshApp);
+        {
+            std::vector<size_t> noSaved;
+            e.cmpDwordR10Zero(offsetof(FastDropSharedData, hasSavedFallThresh));
+            e.jcc(0x84, noSaved);
+            e.movssLoad(0, 10, offsetof(FastDropSharedData, savedFallThreshold));
+            e.movssStore(3, kCharOnFallThreshOff, 0);
+            e.bind(noSaved);
+        }
+        e.movMemR10Imm32(offsetof(FastDropSharedData, noFallThreshApp), 0u);
+        e.movMemR10Imm32(offsetof(FastDropSharedData, hasSavedFallThresh), 0u);
+        e.bind(noThreshApp);
     }
 
     // 2. Wrap m_onTouchGroundCallback (+0xD8) with touchGroundProxyObj
@@ -490,9 +563,23 @@ void EmitFastSpeedNoFallBlock(SilentX64Emit& e)
         e.bind(skipWrap);
     }
 
-    // 3. Zero any pending impact vertical velocity (+0x114) defensively
-    e.bytes({ 0x31, 0xC0 }); // xor eax, eax
-    e.movRegFromR32(3, kCharImpactVVelOff, 0);
+    // 3. Zero the pending landing impact velocity (+0x114) once the character
+    // is grounded AND the field actually holds a downward impact. Zeroing it on
+    // every grounded tick regardless of sign also stomped values the controller
+    // had already moved on from.
+    {
+        std::vector<size_t> skipImpact;
+        e.cmpByteRegZero(3, kCharOnGroundOff);
+        e.jcc(0x84, skipImpact);                    // airborne (onGround == 0)
+        e.xorps(1, 1);                              // xmm1 = 0.0
+        e.movssLoad(0, 3, kCharImpactVVelOff);
+        e.comiss(0, 1);
+        e.jcc(0x83, skipImpact);                    // jae: >= 0, nothing pending
+        e.jcc(0x8A, skipImpact);                    // jp: NaN, leave it alone
+        e.bytes({ 0x31, 0xC0 });                    // xor eax, eax
+        e.movRegFromR32(3, kCharImpactVVelOff, 0);
+        e.bind(skipImpact);
+    }
     e.jmp(doneNoFall);
 
     // Restore branch
@@ -751,7 +838,6 @@ FastDropStubMap EmitFastDropStubs(uint8_t* page, size_t pageSize)
         e.movMemR10Imm32(offsetof(FastDropSharedData, hasSavedGrav), 0u);
         e.movMemR10Imm32(offsetof(FastDropSharedData, walkYApplied), 0u);
         e.movMemR10Imm32(offsetof(FastDropSharedData, hasSavedWalkY), 0u);
-        e.movMemR10Imm32(offsetof(FastDropSharedData, walkYApplied), 0u);
         e.movMemR10Imm32(offsetof(FastDropSharedData, moveSpeedApplied), 0u);
         e.movMemR10Imm32(offsetof(FastDropSharedData, hasSavedWalk), 0u);
         e.movMemR10Imm32(offsetof(FastDropSharedData, hasSavedFallThresh), 0u);
@@ -2559,6 +2645,42 @@ struct TelekillCharBinding {
             return;
         }
 
+        // The local pawn's own position this frame, when it is in the list. It
+        // is what tells a live binding from one left over from a previous life:
+        // a respawn keeps the same GameObject and hands the MoveUnit a brand new
+        // Character, so a cached C++ pointer can outlive the body it points at
+        // and every teleport then writes into a corpse. Bound characters sit
+        // exactly on the local pawn, so any comfortable distance means stale.
+        constexpr float kBindMaxSkewSq = 60.0f * 60.0f;   // world units (6 m)
+        float localPos[3]{};
+        bool haveLocalPos = false;
+        if (localPlayerId) {
+            for (const auto& e : entities.items) {
+                if (e.id != localPlayerId)
+                    continue;
+                std::memcpy(localPos, e.pos, sizeof(localPos));
+                haveLocalPos = std::isfinite(localPos[0]) && std::isfinite(localPos[1]) &&
+                               std::isfinite(localPos[2]) &&
+                               (localPos[0] != 0.0f || localPos[1] != 0.0f ||
+                                localPos[2] != 0.0f);
+                break;
+            }
+        }
+        auto charMatchesLocal = [&](uint64_t charVa) -> bool {
+            if (!charVa)
+                return false;
+            if (!haveLocalPos)
+                return true;   // nothing to contradict it this frame
+            float cp[3]{};
+            if (!ReadMem(charVa + kCharPosOff, cp, sizeof(cp)))
+                return false;
+            const float dx = cp[0] - localPos[0];
+            const float dy = cp[1] - localPos[1];
+            const float dz = cp[2] - localPos[2];
+            const float d2 = dx * dx + dy * dy + dz * dz;
+            return std::isfinite(d2) && d2 <= kBindMaxSkewSq;
+        };
+
         // Primary Solis chain: *(base + kPyInterpHeadRva) -> sys.modules["Globals"]
         // -> player (GameObject) -> ____components__ -> MoveUnit -> character (+0x10)
         if (!PlausiblePointer(globalsModVa)) {
@@ -2576,7 +2698,7 @@ struct TelekillCharBinding {
                 TkReadPyDictLookupLarge(gDict, "player", goVa) && PlausiblePointer(goVa) &&
                 ReadPyTypeName(goVa) == "GameObject") {
                 if (goVa == cachedGoVa && PlausiblePointer(cppCharVa) &&
-                    PlausiblePointer(moveDictVa)) {
+                    PlausiblePointer(moveDictVa) && charMatchesLocal(cppCharVa)) {
                     pyOk = true;
                 } else {
                     const uint64_t goDict = TkFindPyObjectDict(goVa);
@@ -2634,7 +2756,7 @@ struct TelekillCharBinding {
         if (g_fastDropHook.installed && g_fastDropHook.remotePage) {
             uint64_t tracked = 0;
             if (Read(g_fastDropHook.remotePage + offsetof(FastDropSharedData, trackedChar), tracked) &&
-                PlausiblePointer(tracked)) {
+                PlausiblePointer(tracked) && charMatchesLocal(tracked)) {
                 cppCharVa = tracked;
                 fromHookFallback = true;
                 const Entity* self = nullptr;
@@ -2688,6 +2810,8 @@ void ResetTelekill(bool allowReturn, ULONGLONG nowMs)
     g_telekill.targetName.clear();
     g_telekill.targetDistM = 0.0f;
     g_telekill.consecutiveStalls = 0;
+    g_telekill.tpWatchMs = 0;
+    g_telekill.tpBestGap = 1.0e9f;
     g_telekill.aimGate.Reset();
 }
 
@@ -2804,6 +2928,8 @@ void UpdateTelekill(const Camera& cam, const EntityList& entities,
         g_telekill.killLatched = false;
         g_telekill.orbitAngle = 0.0f;
         g_telekill.lastTickMs = nowMs;
+        g_telekill.tpWatchMs = 0;
+        g_telekill.tpBestGap = 1.0e9f;
         g_telekill.aimGate.Reset();
     }
 
@@ -3009,6 +3135,24 @@ void UpdateTelekill(const Camera& cam, const EntityList& entities,
                 g_telekill.noFallGraceUntilMs = nowMs + 1800;
             }
         }
+
+        // Liveness watch. If the offset never closes, the Character* we hold is
+        // not the body being driven this life - the usual cause of Telekill
+        // working in the first fight and then doing nothing after a respawn.
+        // Dropping the binding forces a full component re-walk on the next
+        // Refresh instead of writing the same coordinates into a corpse.
+        if (g_telekill.tpWatchMs == 0) {
+            g_telekill.tpWatchMs = nowMs;
+            g_telekill.tpBestGap = gap;
+        } else if (gap < g_telekill.tpBestGap) {
+            g_telekill.tpBestGap = gap;
+        } else if (nowMs - g_telekill.tpWatchMs > 500 && g_telekill.tpBestGap > 40.0f) {
+            WriteStatusLog("telekill: binding went dead (best gap %.1f) - rebinding",
+                           static_cast<double>(g_telekill.tpBestGap));
+            g_tkBind.ResetMatch();
+            g_telekill.tpWatchMs = 0;
+            g_telekill.tpBestGap = 1.0e9f;
+        }
     }
 
     if (!s.telekillAutoShoot || !IsTargetGameForeground()) {
@@ -3111,6 +3255,11 @@ void ExecuteGameFrame(Overlay& ov, Settings& settings, Camera& live,
         }
     }
 
+    // Skin repaint runs outside the camera block on purpose: a broken camera
+    // chain must not leave a descriptor holding a name that has no owner, and
+    // the restore path has to keep running on frames that draw nothing.
+    ApplySkinChanger(entities, settings);
+
     const bool standaloneTkHeld =
         aegis_guard::IsVipPlan() && settings.telekillEnabled &&
         !settings.telekillUseAimbot &&
@@ -3122,6 +3271,13 @@ void ExecuteGameFrame(Overlay& ov, Settings& settings, Camera& live,
     if (!standaloneTkHeld)
         UpdateAimbot(live, entities, settings, width, height);
     UpdateTelekill(live, entities, settings, width, height, frameNowMs);
+
+    // Standalone no recoil, after the aim passes so a frame they own is
+    // skipped rather than fought. The camera here is the one the player is
+    // looking through, so the kick it measures is the current one.
+    const bool viewOwned = (settings.aimbot && g_aimHeld == 1) ||
+                           g_telekill.active || standaloneTkHeld;
+    UpdateNoRecoil(live, settings, width, height, viewOwned, IsTargetGameForeground());
 
     // After the aim, so a held aim key always wins the view: force down only
     // ever writes pitch on frames where nothing else is steering.

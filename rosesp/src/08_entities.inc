@@ -75,6 +75,12 @@ struct Entity {
     bool poseFromRig = false;
     int  skelIndex = -1;
     LiveSkeletonPose pose{};
+    // Per-frame classifier cache. The list is rebuilt from the process every
+    // frame, so a value computed here cannot survive into the next one: the
+    // render pass, the aim selector, radar, silent aim and the threat HUD all
+    // ask the same question about the same entity, and this turns that into one
+    // track lookup instead of up to six.
+    mutable int8_t charFlag = -1;   // -1 = not asked, 0 = no, 1 = yes
 };
 
 struct EntityList {

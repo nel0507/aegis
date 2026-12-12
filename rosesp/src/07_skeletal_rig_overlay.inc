@@ -167,6 +167,12 @@ bool   g_aimFilterPrimed = false;
 float  g_aimWorldPos[3] = { 0.0f, 0.0f, 0.0f };
 bool   g_aimWorldPrimed = false;
 double g_aimLockGraceUntilSec = 0.0;
+// Lock hold. A single frame where the rig is not streamed (or the entity list
+// blinks during a vehicle swap) used to wipe the lock, the world filter and the
+// angular filter, so the pull restarted from zero every time the skeleton
+// flickered - which reads as a dead aimbot on a strafing target. The lock now
+// survives that for a quarter second before it is really dropped.
+double g_aimLockHoldUntilSec = 0.0;
 float  g_rcsFilteredYaw = 0.0f;
 float  g_rcsFilteredPitch = 0.0f;
 // Closed-loop per-axis mouse gain trim (SendInput mode only). pxPerDeg comes
@@ -183,6 +189,8 @@ float  g_aimTrimPitch = 1.0f;
 float  g_aimTrimSeed = 0.0f;         // aimGain value the trim was learned against
 float  g_aimLastDeltaYawDeg = 0.0f;    // raw axis delta when the last step went out
 float  g_aimLastDeltaPitchDeg = 0.0f;
+float  g_aimLastStepYawDeg = 0.0f;     // angular step asked for on that same tick
+float  g_aimLastStepPitchDeg = 0.0f;
 int    g_aimPushYaw = 0;             // sign of angular step sent last tick, per axis
 int    g_aimPushPitch = 0;
 float  g_hipfireVfov = kFovYDegrees;
@@ -280,6 +288,7 @@ void ResetAimRuntimeState()
     g_aimLockedId = 0;
     g_aimSwitchUntilSec = 0.0;
     g_aimLockGraceUntilSec = 0.0;
+    g_aimLockHoldUntilSec = 0.0;
     g_aimFilteredYaw = 0.0f;
     g_aimFilteredPitch = 0.0f;
     g_aimPrevStepYaw = 0.0f;
@@ -293,6 +302,8 @@ void ResetAimRuntimeState()
     g_aimPushPitch = 0;
     g_aimLastDeltaYawDeg = 0.0f;
     g_aimLastDeltaPitchDeg = 0.0f;
+    g_aimLastStepYawDeg = 0.0f;
+    g_aimLastStepPitchDeg = 0.0f;
 }
 
 void ResetAimMemProbe()

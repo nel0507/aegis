@@ -379,15 +379,25 @@ struct SelectedAimTarget {
 
 // Target selector: filters dead/downed/teammates/spectators/occluded, enforces
 // scope-scaled FOV cone, and prioritizes smallest angular separation from crosshair.
+// preferredId keeps the target that is already held when a challenger is only
+// marginally closer to the crosshair, so tracking stays on one enemy instead of
+// re-picking between two of similar angle every frame.
 bool SelectBestAimTarget(const Camera& cam, const EntityList& entities,
                          const Settings& settings, SelectedAimTarget& out,
-                         int* outCandCount)
+                         int* outCandCount, uint32_t preferredId = 0)
 {
     out = SelectedAimTarget{};
     int cands = 0;
     bool found = false;
+    float bestScore = 1.0e30f;
     constexpr float kAngleTieDeg = 0.15f;
     const float fovLimitDeg = EffectiveAimFovDeg(cam, settings);
+    // Held-target bias grows with the cone: a 6 deg default gets 0.90 deg of
+    // tolerance before a challenger steals the lock, a wide 12 deg cone gets
+    // 1.8. Fixed 0.55 stopped meaning anything once the cone widened, and the
+    // selector flipped between two enemies of similar angle mid-pull.
+    const float kStickyPreferDeg =
+        (std::max)(0.55f, (std::min)(2.0f, fovLimitDeg * 0.15f));
 
     for (const auto& e : entities.items) {
         if (!IsAimCandidate(e, settings))
@@ -410,16 +420,20 @@ bool SelectBestAimTarget(const Camera& cam, const EntityList& entities,
         if (coneDeg > fovLimitDeg)
             continue;
 
+        const float score = coneDeg -
+            ((preferredId != 0 && e.id == preferredId) ? kStickyPreferDeg : 0.0f);
+
         bool better = !found;
         if (found) {
-            if (coneDeg + kAngleTieDeg < out.coneAngleDeg)
+            if (score + kAngleTieDeg < bestScore)
                 better = true;
-            else if (std::fabs(coneDeg - out.coneAngleDeg) <= kAngleTieDeg &&
+            else if (std::fabs(score - bestScore) <= kAngleTieDeg &&
                      e.distance < out.distance)
                 better = true;
         }
         if (better) {
             found = true;
+            bestScore = score;
             out.entity = &e;
             std::memcpy(out.aimPos, aimPos, sizeof(aimPos));
             out.deltaYawDeg = NormalizeYawDeg(dYaw);
@@ -481,10 +495,15 @@ void UpdateAimbot(const Camera& cam, const EntityList& entities, Settings& setti
     g_aimHeld = active ? 1 : 0;
     if (!active) {
         if (aegis_guard::IsVipPlan() && settings.telekillEnabled && settings.telekillUseAimbot) {
+            // Preview stickiness lives here rather than on g_aimPreviewId,
+            // which is cleared at the top of every frame for the menu readout.
+            static uint32_t s_lastPreviewId = 0;
             SelectedAimTarget preview{};
-            if (SelectBestAimTarget(cam, entities, settings, preview, nullptr) && preview.entity) {
+            if (SelectBestAimTarget(cam, entities, settings, preview, nullptr,
+                                    s_lastPreviewId) && preview.entity) {
                 g_aimPreviewId = preview.entity->id;
                 g_aimPreviewValid = true;
+                s_lastPreviewId = preview.entity->id;
             }
         }
         ResetAimRuntimeState();
@@ -517,8 +536,8 @@ void UpdateAimbot(const Camera& cam, const EntityList& entities, Settings& setti
                     float dYaw = 0.0f, dPitch = 0.0f, coneDeg = 0.0f;
                     if (ComputeAimAngleDelta(cam, aimPos, dYaw, dPitch, coneDeg)) {
                         const float keepFov = (std::min)(
-                            45.0f,
-                            (std::max)(effectiveFovDeg * 1.65f, effectiveFovDeg + 3.0f));
+                            30.0f,
+                            (std::max)(effectiveFovDeg * 2.0f, effectiveFovDeg + 6.0f));
                         if (coneDeg <= keepFov) {
                             target.entity = lockedEnt;
                             std::memcpy(target.aimPos, aimPos, sizeof(aimPos));
@@ -528,6 +547,7 @@ void UpdateAimbot(const Camera& cam, const EntityList& entities, Settings& setti
                             target.distance = lockedEnt->distance;
                             g_aimCand = 1;
                             g_aimLockGraceUntilSec = nowSec + 0.120;
+                            g_aimLockHoldUntilSec  = nowSec + 0.250;
                             haveTarget = true;
                         }
                     }
@@ -537,8 +557,8 @@ void UpdateAimbot(const Camera& cam, const EntityList& entities, Settings& setti
                 float dYaw = 0.0f, dPitch = 0.0f, coneDeg = 0.0f;
                 if (ComputeAimAngleDelta(cam, g_aimWorldPos, dYaw, dPitch, coneDeg)) {
                     const float keepFov = (std::min)(
-                        45.0f,
-                        (std::max)(effectiveFovDeg * 1.65f, effectiveFovDeg + 3.0f));
+                        30.0f,
+                        (std::max)(effectiveFovDeg * 2.0f, effectiveFovDeg + 6.0f));
                     if (coneDeg <= keepFov) {
                         target.entity = lockedEnt;
                         std::memcpy(target.aimPos, g_aimWorldPos, sizeof(g_aimWorldPos));
@@ -547,6 +567,7 @@ void UpdateAimbot(const Camera& cam, const EntityList& entities, Settings& setti
                         target.coneAngleDeg = coneDeg;
                         target.distance = lockedEnt->distance;
                         g_aimCand = 1;
+                        g_aimLockHoldUntilSec = nowSec + 0.250;
                         haveTarget = true;
                     }
                 }
@@ -569,13 +590,24 @@ void UpdateAimbot(const Camera& cam, const EntityList& entities, Settings& setti
     }
 
     if (!haveTarget) {
-        if (!SelectBestAimTarget(cam, entities, settings, target, &g_aimCand)) {
+        if (!SelectBestAimTarget(cam, entities, settings, target, &g_aimCand,
+                                 g_aimLastTargetId)) {
+            // Hold instead of wipe. Resetting here threw away the lock, the
+            // world-space filter and the angular filter whenever the rig went
+            // unstreamed for one frame, and the next frame restarted the pull
+            // from a 35% ramp. The lock is only really dropped when it stays
+            // gone past the hold window.
+            if (g_aimLockedId != 0 && nowSec < g_aimLockHoldUntilSec) {
+                g_aimLastSec = nowSec;   // keep dt at one frame across the gap
+                return;
+            }
             ResetAimRuntimeState();
             return;
         }
         if (target.entity) {
             g_aimLockedId = target.entity->id;
             g_aimLockGraceUntilSec = nowSec + 0.120;
+            g_aimLockHoldUntilSec  = nowSec + 0.250;
         }
     }
 
@@ -653,9 +685,20 @@ void UpdateAimbot(const Camera& cam, const EntityList& entities, Settings& setti
     const float baseStepScale = (smooth <= 1.001f)
         ? 1.0f
         : (1.0f - std::pow((std::max)(0.0f, 1.0f - (1.0f / smooth)), dtTicks));
-    const float coreFrac = 1.0f - (std::min)(1.0f, target.coneAngleDeg / 2.0f);
-    const float stickyBoost = (smooth <= 1.001f) ? 1.0f : (1.0f + coreFrac * 0.55f);
-    float stepScale = (std::min)(1.0f, baseStepScale * stickyBoost);
+
+    // Sticky core. Close range the pull converges at the same rate whatever the
+    // smoothness slider says: at smooth 1 baseStepScale is already 1.0, so the
+    // core lift only fills the gap that 2, 3.5 and 5 leave behind. Outside the
+    // zone baseStepScale is untouched, so the long approach keeps every bit of
+    // its smoothing. The zone is an angle, so it tracks effectiveFovDeg: 6 deg
+    // crosses at 3.0, a scoped 1.5 deg crosses at 2.5 (floor) because pixels
+    // are being spent faster there. The blend starts at 0.60 and gains 0.10 per
+    // smoothness step, saturating at smooth 5; above that the core sits at the
+    // nonOvershootFrac ceiling the guard already allows.
+    const float coreZoneDeg = (std::max)(2.5f, (std::min)(8.0f, effectiveFovDeg * 0.50f));
+    const float coreFrac = 1.0f - (std::min)(1.0f, target.coneAngleDeg / coreZoneDeg);
+    const float stickyBlend = (std::max)(0.60f, (std::min)(1.0f, 0.60f + 0.10f * (smooth - 1.0f)));
+    float stepScale = (std::min)(1.0f, baseStepScale + (1.0f - baseStepScale) * coreFrac * stickyBlend);
     if (g_aimSwitchUntilSec > nowSec) {
         const float rem = static_cast<float>(g_aimSwitchUntilSec - nowSec);
         const float ramp = (std::max)(0.25f, 1.0f - (rem / 0.090f) * 0.75f);
@@ -913,16 +956,17 @@ void UpdateAimbot(const Camera& cam, const EntityList& entities, Settings& setti
         g_rcsFilteredPitch = 0.0f;
     }
 
-    // Closed-loop trim: judge last tick's counts by this tick's axis error,
-    // then scale this tick's. Mouse mode only - memory mode writes angles
-    // directly and has no counts-per-degree guess to learn. A push that lands
-    // on the other side of the bone, or leaves the error bigger than it found
-    // it, was too big: shrink that axis. Error that collapsed without flipping
-    // is evidence the gain is at least this high, so creep up - that creep is
-    // what stops the slow approach that stalls short of the enemy. The gates
-    // (axis was pushed, error was real) keep target motion and the user's own
-    // mouse from being read as calibration. Trim is per-axis because vertical
-    // and horizontal sensitivity are independent guesses in every game.
+    // Closed-loop gain trim (mouse mode only). Each axis judges the push it
+    // actually sent against what the camera did with it:
+    //   - the error came back on the other side and is still large -> overshoot
+    //   - the error shrank far less than the step asked for         -> undershoot
+    // Everything else teaches nothing. The previous rule read "the error grew"
+    // as overshoot, which is also exactly what a strafing target and the user's
+    // own mouse look like, so the trim ratcheted down on every engagement and
+    // then could not come back: recovery needed a 20% collapse in one tick, and
+    // a too-small trim never produces one. That one-way ratchet is the dead
+    // pull - the aim sent counts, the camera barely moved, the crosshair looked
+    // like it was ignoring the key.
     if (settings.aimGain != g_aimTrimSeed) {
         g_aimTrimYaw = 1.0f;
         g_aimTrimPitch = 1.0f;
@@ -931,33 +975,50 @@ void UpdateAimbot(const Camera& cam, const EntityList& entities, Settings& setti
         g_aimPushPitch = 0;
     }
     if (isMouseMode) {
-        if (g_aimPushYaw != 0 && std::fabs(g_aimLastDeltaYawDeg) > 0.15f) {
-            const float prevYaw = std::fabs(g_aimLastDeltaYawDeg);
-            const float nowYaw = std::fabs(deltaYaw);
-            const bool flippedYaw = (deltaYaw > 0.0f) != (g_aimLastDeltaYawDeg > 0.0f);
-            if (flippedYaw && nowYaw > prevYaw * 0.5f)
-                g_aimTrimYaw = (std::max)(0.25f, g_aimTrimYaw * 0.62f);
-            else if (nowYaw > prevYaw * 1.04f)
-                g_aimTrimYaw = (std::max)(0.25f, g_aimTrimYaw * 0.72f);
-            else if (!flippedYaw && nowYaw < prevYaw * 0.80f)
-                g_aimTrimYaw = (std::min)(2.50f, g_aimTrimYaw * 1.03f);
-        }
-        if (g_aimPushPitch != 0 && std::fabs(g_aimLastDeltaPitchDeg) > 0.15f) {
-            const float prevPitch = std::fabs(g_aimLastDeltaPitchDeg);
-            const float nowPitch = std::fabs(deltaPitch);
-            const bool flippedPitch = (deltaPitch > 0.0f) != (g_aimLastDeltaPitchDeg > 0.0f);
-            if (flippedPitch && nowPitch > prevPitch * 0.5f)
-                g_aimTrimPitch = (std::max)(0.25f, g_aimTrimPitch * 0.62f);
-            else if (nowPitch > prevPitch * 1.04f)
-                g_aimTrimPitch = (std::max)(0.25f, g_aimTrimPitch * 0.72f);
-            else if (!flippedPitch && nowPitch < prevPitch * 0.80f)
-                g_aimTrimPitch = (std::min)(2.50f, g_aimTrimPitch * 1.03f);
-        }
+        auto judgeAxis = [](int pushed, float prevDelta, float stepDeg,
+                            float nowDelta, float& trim) {
+            const float prevMag = std::fabs(prevDelta);
+            const float nowMag  = std::fabs(nowDelta);
+            if (pushed == 0 || !std::isfinite(prevMag) || !std::isfinite(nowMag))
+                return;
+            if (prevMag < 0.35f)                     // nothing worth judging
+                return;
+            const float asked = (std::min)(1.0f, std::fabs(stepDeg) / prevMag);
+            if (asked < 0.02f)
+                return;
+            const bool flipped = (nowDelta * prevDelta) < 0.0f;
+            const float ratio = nowMag / prevMag;
+            // A push toward the crosshair can only ever shrink the error. If it
+            // grew, the geometry moved (target strafed, user pulled the mouse)
+            // and the tick says nothing about our counts - the old code read
+            // that as "too much" and ratcheted the gain down for it.
+            if (!flipped && ratio > 1.0f)
+                return;
+            if (flipped && nowMag > prevMag * 0.35f) {
+                trim *= 0.80f;                       // really went past the bone
+            } else if (!flipped) {
+                const float ideal = 1.0f - asked;    // error left if 1 count == 1 px
+                if (ratio > ideal * 1.10f + 0.02f)
+                    trim *= 1.08f;                   // under-rotated for what we sent
+                else if (ratio < ideal * 0.78f && ratio > ideal * 0.45f)
+                    trim *= 0.92f;                   // over-rotated, plausibly our doing
+            }
+            trim = (std::max)(0.55f, (std::min)(3.00f, trim));
+        };
+        judgeAxis(g_aimPushYaw, g_aimLastDeltaYawDeg, g_aimLastStepYawDeg,
+                  deltaYaw, g_aimTrimYaw);
+        judgeAxis(g_aimPushPitch, g_aimLastDeltaPitchDeg, g_aimLastStepPitchDeg,
+                  deltaPitch, g_aimTrimPitch);
     }
 
     float stepYawDeg = 0.0f, stepPitchDeg = 0.0f;
-    if (!computeSmoothedStep(deltaYaw, deltaPitch, stepYawDeg, stepPitchDeg))
+    if (!computeSmoothedStep(deltaYaw, deltaPitch, stepYawDeg, stepPitchDeg)) {
+        // Nothing sent this tick, so the next judgement must not pair a stale
+        // push with a fresh error.
+        g_aimPushYaw = 0;
+        g_aimPushPitch = 0;
         return;
+    }
 
     // Convert camera-space angular step (deg) into relative mouse counts via
     // live engine projection focal lengths. Clear opposing sub-pixel residuals
@@ -995,8 +1056,11 @@ void UpdateAimbot(const Camera& cam, const EntityList& entities, Settings& setti
     g_aimResX = (std::max)(-0.95f, (std::min)(0.95f, moveX - static_cast<float>(dx)));
     g_aimResY = (std::max)(-0.95f, (std::min)(0.95f, moveY - static_cast<float>(dy)));
 
-    if (dx == 0 && dy == 0)
+    if (dx == 0 && dy == 0) {
+        g_aimPushYaw = 0;
+        g_aimPushPitch = 0;
         return;
+    }
 
     // Mode 0: SendInput relative mouse movement.
     INPUT in{};
@@ -1016,8 +1080,12 @@ void UpdateAimbot(const Camera& cam, const EntityList& entities, Settings& setti
             ? ((stepPitchDeg > 0.0f) ? 1 : (stepPitchDeg < 0.0f) ? -1 : 0) : 0;
         g_aimLastDeltaYawDeg = deltaYaw;
         g_aimLastDeltaPitchDeg = deltaPitch;
+        g_aimLastStepYawDeg = stepYawDeg;
+        g_aimLastStepPitchDeg = stepPitchDeg;
     } else {
         ++g_aimFails;
+        g_aimPushYaw = 0;
+        g_aimPushPitch = 0;
     }
 }
 
@@ -1222,6 +1290,11 @@ struct TelekillController {
     ULONGLONG lastTickMs = 0;
     ULONGLONG noFallGraceUntilMs = 0;
     ULONGLONG lastRecenterMs = 0;
+    // Teleport liveness watch. A healthy binding closes the offset within a
+    // couple of ticks; one left pointing at a dead Character reports a healthy
+    // gap forever and silently teleports into nothing.
+    ULONGLONG tpWatchMs = 0;
+    float tpBestGap = 1.0e9f;
     int consecutiveStalls = 0;
     TelekillAimSampleGate aimGate;
 

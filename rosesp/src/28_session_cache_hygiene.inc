@@ -12,6 +12,9 @@ void ClearAllMatchCaches()
     g_motion.clear();
     g_vehRiders.clear();
     g_seatLatch.clear();
+    ResetNoRecoilRuntime();
+    ResetSkinChanger(true);
+    ClearSkinPalette();
     g_poseHoldCache.clear();
     g_boxDimCache.clear();
     g_modelNames.clear();
@@ -37,7 +40,7 @@ void PruneStaleCaches(ULONGLONG nowMs)
             ++it;
     }
     for (auto it = g_seatLatch.begin(); it != g_seatLatch.end(); ) {
-        if (it->second.seatMs == 0 || nowMs - it->second.seatMs > 30000)
+        if (it->second.seenMs == 0 || nowMs - it->second.seenMs > 30000)
             it = g_seatLatch.erase(it);
         else
             ++it;
@@ -68,6 +71,19 @@ void PruneStaleCaches(ULONGLONG nowMs)
         g_rigTopologyCache.clear();
     if (g_weaponMuzzleCache.size() > 256)
         g_weaponMuzzleCache.clear();
+    // Skin palette: evict archetypes unseen for > 30 s so the 512-entry cap
+    // is a working set, not a one-way ratchet that stops harvesting for the
+    // rest of the session. A descriptor an active name-mode slot still holds
+    // stays until the slot restores it.
+    for (auto it = g_skinPalette.begin(); it != g_skinPalette.end(); ) {
+        if (nowMs - it->second.lastSeenMs <= 30000) { ++it; continue; }
+        bool held = false;
+        for (const auto& kv : g_skinSlots) {
+            if (kv.second.mode == 0 && kv.second.key == it->first) { held = true; break; }
+        }
+        if (held) { ++it; continue; }
+        it = g_skinPalette.erase(it);
+    }
 }
 
 // Isolated Camera FOV changer:

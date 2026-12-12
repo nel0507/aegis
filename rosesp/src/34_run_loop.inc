@@ -472,6 +472,11 @@ int Run(const wchar_t* processName)
                 ResetTelekill(false, 0);
                 std::printf("telekill locked (standard plan)\n");
             }
+            if (!FeatureAllowed(kFeatSkinChanger) && settings.skinChanger) {
+                settings.skinChanger = false;
+                ResetSkinChanger(true);
+                std::printf("skin changer locked (standard plan)\n");
+            }
             RefreshLicenceText();
         }
 

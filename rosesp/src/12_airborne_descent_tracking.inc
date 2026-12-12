@@ -184,7 +184,7 @@ bool CollectEntities(EntityList& out, const Camera& cam)
                             const float dy = e.pos[1] - cam.eye[1];
                             const float dz = e.pos[2] - cam.eye[2];
                             e.distance = std::sqrt(dx * dx + dy * dy + dz * dz);
-                            out.items.push_back(e);
+                            out.items.emplace_back(std::move(e));
                         }
                     }
                 }
@@ -206,6 +206,23 @@ bool CollectEntities(EntityList& out, const Camera& cam)
             break;
         }
     }
+
+    // Team anchor. g_localTeamId is published from the local avatar's Python
+    // dict; when that read misses - a spectated frame, a vehicle, an avatar
+    // whose dict is not up yet - it stays 0, getLocalTeamId stays 0, and every
+    // player in the lobby then reads as an enemy: boxes, snaplines and a threat
+    // count over teammates. The local pawn carries battleGroundTeamID itself,
+    // so the entity is used as the fallback anchor for the same value.
+    for (const auto& e : out.items) {
+        if (!(e.isLocalAvatar || (localAvatarId && e.id == localAvatarId)))
+            continue;
+        if (e.teamId > 0 && e.teamId != g_localTeamId) {
+            g_localTeamId = e.teamId;
+            g_teammateIds.clear();   // the roster was read for the old team
+        }
+        break;
+    }
+
     for (auto& e : out.items) {
         if (e.isVehicle || e.isProp)
             continue;

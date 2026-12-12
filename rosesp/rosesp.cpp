@@ -37,6 +37,7 @@
 //   21_off_screen_arrows
 //   22_radar
 //   23_aimbot
+//   23a_no_recoil
 //   24_riders
 //   25_landing_watch
 //   26_fallback_skeleton
@@ -162,6 +163,8 @@ namespace {
 #include "src/21_off_screen_arrows.inc"
 #include "src/22_radar.inc"
 #include "src/23_aimbot.inc"
+#include "src/23a_no_recoil.inc"
+#include "src/23b_skin_changer.inc"
 #include "src/24_riders.inc"
 #include "src/25_landing_watch.inc"
 #include "src/26_fallback_skeleton.inc"

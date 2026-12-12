@@ -19,13 +19,15 @@ bool ReadMem(uint64_t va, void* out, size_t len)
     return got == len;
 }
 
-// Silent aim is the one feature in this program that writes to the game, and it
-// writes exactly two floats: the local player's aim angles, for the length of a
-// single click, restored immediately. Everything else reads.
+// Two features write to the game, both narrow and both reversible: silent aim
+// rewrites the local player's aim angles for the length of a single click and
+// restores them immediately, and the skin changer rewrites an archetype's model
+// name - or one body's descriptor pointer - and puts the original back on
+// disable. Everything else reads.
 //
 // The gate is the feature switch, not the handle. Write rights are requested
 // when the process is opened because a handle cannot be upgraded later, but this
-// function refuses every write while silent aim is off - so a normal ESP run
+// function refuses every write while both features are off - so a normal ESP run
 // touches nothing, whatever rights the handle happens to carry.
 bool WriteMem(uint64_t va, const void* src, size_t len)
 {
